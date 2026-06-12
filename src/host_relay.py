@@ -45,6 +45,9 @@ PID = 0x0202
 RELAY_PORT = int(os.getenv("ACK05_RELAY_PORT", "6789"))
 RECONNECT_DELAY = 3.0
 
+# Platform detection: macOS uses IOKit (vendor-only), Linux uses hidraw (vendor + keyboard fallback)
+_IS_LINUX = sys.platform == "linux"
+
 # Report IDs and vendor interface constants
 # Source: Linux kernel drivers/hid/bpf/progs/XPPen__ACK05.bpf.c
 _REPORT_KBD         = 0x06    # Standard keyboard report: buttons + wheel
@@ -152,14 +155,13 @@ def _decode_kbd_report(data: list[int], last_pressed: int) -> tuple[Optional[dic
 
 def _read_interface(path: bytes, stop: threading.Event) -> None:
     """
-    DEPRECATED: Read one HID interface via report 0x06 (keyboard mode).
+    Read one HID interface via report 0x06 (keyboard mode).
     
-    This function is NOT used in the main reader loop — the vendor interface
-    (0xFF0A usage_page) is the only accessible interface on macOS due to IOKit
-    exclusive access claims on the keyboard/mouse/digitizer HID interfaces.
+    On macOS: NOT used — the vendor interface (0xFF0A usage_page) is the only
+    accessible interface due to IOKit exclusive access claims.
     
-    Kept for reference/legacy fallback only. To use this code path, remove the
-    `or not is_vendor` filter in _hid_reader_loop().
+    On Linux: Used as fallback when the kernel BPF HID driver (6.3+) intercepts
+    the vendor interface and translates events to standard keyboard reports.
     """
     try:
         dev = hid.Device(path=path)
@@ -326,21 +328,52 @@ def _hid_reader_loop(stop: threading.Event) -> None:
         for info in interfaces:
             path       = info["path"]
             usage_page = info.get("usage_page", 0)
+            usage      = info.get("usage", 0)
             is_vendor  = usage_page == _VENDOR_USAGE_PAGE
+            is_keyboard = usage_page == 1 and usage == 6
 
-            # Only start one thread per unique path; skip non-vendor interfaces
-            # (macOS IOKit holds exclusive access on keyboard/mouse/digitizer)
-            if path in seen_paths or not is_vendor:
+            # Skip duplicate paths
+            if path in seen_paths:
                 continue
+
+            # Platform-specific interface selection:
+            # - macOS: vendor-only (IOKit holds exclusive access on keyboard/mouse)
+            # - Linux: vendor first, keyboard as fallback (BPF driver may consume vendor)
+            if _IS_LINUX:
+                # On Linux, try vendor interface first; if not available, use keyboard
+                # Note: hidapi on Linux may report usage_page=0, so also check for keyboard usage
+                if not is_vendor and not is_keyboard:
+                    continue
+                # Prefer vendor interface; skip keyboard if vendor is available
+                if is_keyboard and any(
+                    i.get("usage_page") == _VENDOR_USAGE_PAGE
+                    for i in interfaces
+                    if i["path"] != path
+                ):
+                    continue
+            else:
+                # macOS: vendor-only
+                if not is_vendor:
+                    continue
+
             seen_paths.add(path)
 
-            log.info("  path=%-30s  usage_page=0x%04x  -> vendor (all events)",
-                     path.decode(errors="replace"), usage_page)
-            t = threading.Thread(
-                target=_read_vendor_interface,
-                args=(path, iface_stop),
-                daemon=True,
-            )
+            if is_vendor:
+                log.info("  path=%-30s  usage_page=0x%04x  -> vendor (all events)",
+                         path.decode(errors="replace"), usage_page)
+                t = threading.Thread(
+                    target=_read_vendor_interface,
+                    args=(path, iface_stop),
+                    daemon=True,
+                )
+            else:
+                log.info("  path=%-30s  usage_page=0x%04x  -> keyboard (fallback)",
+                         path.decode(errors="replace"), usage_page)
+                t = threading.Thread(
+                    target=_read_interface,
+                    args=(path, iface_stop),
+                    daemon=True,
+                )
             t.start()
             threads.append(t)
 

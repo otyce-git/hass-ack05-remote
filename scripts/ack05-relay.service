@@ -1,0 +1,28 @@
+[Unit]
+Description=ACK05 HID Relay - reads USB device and broadcasts events over TCP
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/xppen
+ExecStart=/usr/bin/python3 /opt/xppen/src/host_relay.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ack05-relay
+
+# Environment variables (override in /etc/ack05-relay.env if needed)
+Environment=LOG_LEVEL=INFO
+Environment=ACK05_RELAY_PORT=6789
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/xppen
+
+[Install]
+WantedBy=multi-user.target

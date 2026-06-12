@@ -1,0 +1,8 @@
+# Host-side dependencies for host_relay.py
+# Install on the machine that has direct USB access to the ACK05 receiver
+# (Proxmox host, macOS dev machine, etc.)
+#
+# On Linux, also install: apt install libhidapi-hidraw0
+# On macOS, hidapi is bundled with the hid package
+
+hid==1.0.6

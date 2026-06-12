@@ -17,7 +17,7 @@ services:
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # Connect to the macOS host relay (reads HID and forwards events over TCP)
-      - ACK05_RELAY_HOST=host.docker.internal:6789
+      - ACK05_RELAY_HOST=${ACK05_RELAY_HOST:-host.docker.internal}:${ACK05_RELAY_PORT:-6789}
       # Home Assistant connection (optional if HA_HOST not set, control disabled)
       - HA_HOST=${HA_HOST:-}
       - HA_PORT=${HA_PORT:-8123}

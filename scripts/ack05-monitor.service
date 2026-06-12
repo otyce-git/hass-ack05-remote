@@ -1,0 +1,21 @@
+[Unit]
+Description=ACK05 Monitor - dispatches HID events to Home Assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/xppen
+ExecStart=/usr/bin/python3 /opt/xppen/src/monitor.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ack05-monitor
+
+# Environment file (copy .env.example to /etc/ack05-monitor.env and edit)
+EnvironmentFile=/etc/ack05-monitor.env
+
+[Install]
+WantedBy=multi-user.target
