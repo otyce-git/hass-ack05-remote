@@ -1,0 +1,39 @@
+services:
+  ack05-monitor:
+    build: .
+    image: xppen-ack05-monitor:latest
+    container_name: ack05-monitor
+    restart: unless-stopped
+
+    # --privileged  → full /dev access once the device is attached via USB/IP
+    # pid: host     → required for nsenter to enter Docker Desktop's VM mount namespace
+    privileged: true
+    pid: host
+
+    # Expose /dev so the USB/IP-attached hidraw nodes are accessible
+    volumes:
+      - /dev:/dev
+
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # Connect to the macOS host relay (reads HID and forwards events over TCP)
+      - ACK05_RELAY_HOST=host.docker.internal:6789
+      # Home Assistant connection (optional if HA_HOST not set, control disabled)
+      - HA_HOST=${HA_HOST:-}
+      - HA_PORT=${HA_PORT:-8123}
+      - HA_TOKEN=${HA_TOKEN:-}
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    # Load optional overrides from .env (not required)
+    env_file:
+      - path: .env
+        required: false
+
+    # JSON lines appear in: docker compose logs -f
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        # HID access via hidraw kernel interface
+        libhidapi-hidraw0 \
+        libhidapi-dev \
+        # Diagnostic utilities (handy for debugging in the container)
+        usbutils \
+        evtest \
+        iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir ipython
+
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+

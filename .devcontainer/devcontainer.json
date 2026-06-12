@@ -1,0 +1,47 @@
+{
+  "name": "xppen-ack05-dev",
+  "build": {
+    "dockerfile": "Dockerfile.dev",
+    "context": ".."
+  },
+
+  // --privileged   → full access to /dev once the device is attached
+  // --pid=host     → required so nsenter can enter Docker Desktop's VM mount
+  //                  namespace and run usbip tools (see scripts/attach-device.sh)
+  //
+  // BEFORE opening this container you must start the USB/IP server on the macOS host:
+  //   cd ~/usbip && cargo run --release --example host
+  //   (one-time build: cargo build --release --example host)
+  //   See scripts/host-setup.md for full instructions.
+  "runArgs": [
+    "--privileged",
+    "--pid=host"
+  ],
+
+  // After the container starts, attach the ACK05 USB receiver into Docker's VM.
+  // This creates /dev/hidraw* so the Python monitor can read it.
+  "postStartCommand": "bash scripts/attach-device.sh",
+
+  "remoteUser": "root",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.pylint",
+        "ms-python.black-formatter",
+        "ms-python.isort"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python",
+        "editor.formatOnSave": true,
+        "[python]": {
+          "editor.defaultFormatter": "ms-python.black-formatter"
+        }
+      }
+    }
+  },
+
+  "postCreateCommand": "echo 'Dev container ready. Run: python src/monitor.py'"
+}
+

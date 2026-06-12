@@ -1,0 +1,69 @@
+{
+  "media_players": [
+    {
+      "entity_id": "media_player.lsxii",
+      "name": "LSX II",
+      "key": 1
+    },
+    {
+      "entity_id": "media_player.tv",
+      "name": "TV",
+      "key": 2
+    },
+    {
+      "entity_id": "media_player.kitchen",
+      "name": "Kitchen",
+      "key": 3
+    }
+  ],
+  "key_mapping": {
+    "4": {
+      "action": "play_pause",
+      "description": "Play/Pause"
+    },
+    "5": {
+      "action": "next_track",
+      "description": "Next Track"
+    },
+    "6": {
+      "action": "previous_track",
+      "description": "Previous Track"
+    },
+    "7": {
+      "action": "reserved",
+      "description": "Reserved"
+    },
+    "8": {
+      "action": "select_source",
+      "short_source": "tv",
+      "long_source": "optical",
+      "description": "TV/HDMI (short) / Optical (long)"
+    },
+    "9": {
+      "action": "select_source",
+      "short_source": "analog",
+      "long_source": "bluetooth",
+      "description": "Analog (short) / Bluetooth (long)"
+    },
+    "10": {
+      "action": "select_source",
+      "short_source": "usb",
+      "long_source": "wifi",
+      "description": "USB (short) / WiFi (long)"
+    }
+  },
+  "dial_mapping": {
+    "clockwise": {
+      "action": "volume_up",
+      "description": "Volume Up"
+    },
+    "counter-clockwise": {
+      "action": "volume_down",
+      "description": "Volume Down"
+    },
+    "press": {
+      "action": "toggle_mute",
+      "description": "Mute/Unmute"
+    }
+  }
+}

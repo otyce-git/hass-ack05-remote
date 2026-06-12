@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ACK05 · KEF LSX II Config</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #09090d;
+      color: #e4e4ec;
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 52px 24px 64px;
+      gap: 38px;
+    }
+
+    /* ── Page header ── */
+    .page-title { text-align: center; user-select: none; }
+    .page-title h1 {
+      font-size: 20px; font-weight: 700; letter-spacing: -0.4px; color: #f0f0f6;
+    }
+    .page-title p {
+      font-size: 12px; color: #55555e; margin-top: 5px;
+      letter-spacing: 0.9px; text-transform: uppercase;
+    }
+
+    /* ════════════════════════════════════════
+       REMOTE — landscape, dial-left layout
+    ════════════════════════════════════════ */
+
+    /* Outer wrapper — clearance for the dial that overflows the top-left corner */
+    .remote-wrap {
+      position: relative;
+      padding: 12px 0 6px 12px;
+    }
+
+    /* The physical device body */
+    .remote {
+      position: relative;
+      display: flex;
+      flex-direction: row;
+      width: 526px;
+      height: 258px;
+      background: linear-gradient(165deg, #282830 0%, #1d1d24 42%, #131317 100%);
+      border-radius: 22px;
+      border: 1px solid rgba(255,255,255,0.07);
+      box-shadow:
+        0 0 0 1.5px rgba(0,0,0,0.85),
+        0 30px 90px rgba(0,0,0,0.92),
+        0 10px 30px rgba(0,0,0,0.55),
+        inset 0 1px 0 rgba(255,255,255,0.08),
+        inset 0 -1px 0 rgba(0,0,0,0.55);
+      overflow: visible; /* lets dial extend above/below */
+    }
+
+    /* USB-C port nub — left edge, below the dial */
+    .usb-port {
+      position: absolute;
+      left: 0;
+      top: 175px;
+      width: 3px;
+      height: 20px;
+      border-radius: 0 3px 3px 0;
+      background: #080808;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-left: none;
+      z-index: 10;
+    }
+
+    /* ── Dial section — spacer so buttons start after dial width ── */
+    .dial-section {
+      flex-shrink: 0;
+      width: 164px;
+      position: relative;
+    }
+
+    /* Knurled dial — anchored top-left corner, slightly offset outside */
+    .dial-outer {
+      position: absolute;
+      left: -8px;
+      top: -8px;
+      width: 164px;
+      height: 164px;
+      border-radius: 50%;
+      /* knurled texture: repeating fine conic stripes + base radial */
+      background:
+        repeating-conic-gradient(
+          from 0deg at 50% 50%,
+          rgba(255,255,255,0.036) 0deg 1.4deg,
+          rgba(0,0,0,0.11) 1.4deg 2.8deg
+        ),
+        radial-gradient(circle at 46% 42%, #35353d 0%, #20202a 52%, #111116 100%);
+      border: 2.5px solid #07070a;
+      box-shadow:
+        0 8px 28px rgba(0,0,0,0.75),
+        0 3px 8px rgba(0,0,0,0.5),
+        inset 0 2px 6px rgba(255,255,255,0.045),
+        inset 0 -4px 12px rgba(0,0,0,0.55);
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* Subtle inner bevel ring separating knurl from smooth centre */
+    .dial-outer::before {
+      content: '';
+      position: absolute;
+      inset: 10px;
+      border-radius: 50%;
+      border: 1px solid rgba(0,0,0,0.75);
+      box-shadow:
+        inset 0 0 0 1px rgba(255,255,255,0.03),
+        0 0 0 1px rgba(255,255,255,0.025);
+      pointer-events: none;
+    }
+
+    /* Press button (inner circle) */
+    .dial-inner {
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 37% 32%, #3c3c46, #121218);
+      border: 2px solid #060608;
+      box-shadow:
+        0 3px 12px rgba(0,0,0,0.7),
+        inset 0 2px 4px rgba(255,255,255,0.065),
+        inset 0 -2px 7px rgba(0,0,0,0.6);
+      position: relative;
+      z-index: 1;
+    }
+
+    /* Small indicator line on inner button */
+    .dial-inner::after {
+      content: '';
+      position: absolute;
+      top: 6px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 10px;
+      height: 2px;
+      border-radius: 1px;
+      background: rgba(255,255,255,0.09);
+    }
+
+    /* XP-Pen logo — lower-left corner of device, beneath dial */
+    .brand {
+      position: absolute;
+      bottom: 18px;
+      left: 14px;
+      font-size: 9.5px;
+      font-weight: 700;
+      line-height: 1.15;
+      color: rgba(255,255,255,0.10);
+      letter-spacing: 0.3px;
+      user-select: none;
+      z-index: 2;
+    }
+    .brand span { display: block; }
+
+    /* ── Button section (right) ── */
+    .btn-section {
+      flex: 1;
+      position: relative;
+      padding: 16px 16px 16px 6px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── CSS Grid matching actual physical layout ──
+       Row 1: k1  k2  k3  k7(tall)
+       Row 2: k4  k5  k6  k7(cont)
+       Row 3: k8  k9(wide)   k10
+    ── */
+    .btn-grid {
+      flex: 1;
+      display: grid;
+      grid-template-areas:
+        "k1 k2 k3 k7"
+        "k4 k5 k6 k7"
+        "k8 k9 k9 k10";
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: repeat(3, 1fr);
+      gap: 7px;
+    }
+
+    .gk1  { grid-area: k1; }
+    .gk2  { grid-area: k2; }
+    .gk3  { grid-area: k3; }
+    .gk4  { grid-area: k4; }
+    .gk5  { grid-area: k5; }
+    .gk6  { grid-area: k6; }
+    .gk7  { grid-area: k7; }
+    .gk8  { grid-area: k8; }
+    .gk9  { grid-area: k9; }
+    .gk10 { grid-area: k10; }
+
+    /* ── Base button ── */
+    .btn {
+      position: relative;
+      border-radius: 11px;
+      padding: 7px 5px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      cursor: default;
+      user-select: none;
+      box-shadow:
+        0 3px 8px rgba(0,0,0,0.5),
+        inset 0 1px 0 rgba(255,255,255,0.085),
+        inset 0 -1px 0 rgba(0,0,0,0.4);
+      transition: transform 0.09s ease, filter 0.1s ease;
+    }
+    .btn:hover  { transform: translateY(-1.5px) scale(1.025); filter: brightness(1.4); }
+    .btn:active { transform: translateY(0) scale(0.97); filter: brightness(0.85); }
+
+    /* Key number */
+    .kn {
+      position: absolute;
+      top: 4px; right: 6px;
+      font-size: 8px; font-weight: 700; opacity: 0.24;
+    }
+
+    .btn-icon      { font-size: 17px; line-height: 1; }
+    .btn-icon-text {
+      font-size: 10.5px; font-weight: 800; letter-spacing: 0.3px;
+      color: rgba(255,255,255,0.62); line-height: 1;
+    }
+    .btn-label {
+      font-size: 9px; font-weight: 600;
+      color: rgba(255,255,255,0.82);
+      text-align: center; line-height: 1.3;
+    }
+    /* ── Dual-use button layout (press / divider / hold) ── */
+    .btn.dual {
+      justify-content: space-between;
+      padding: 8px 5px;
+      gap: 0;
+    }
+
+    .btn-primary {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      flex: 1;
+      width: 100%;
+    }
+
+    /* Amber gradient divider — separates press action from hold action */
+    .btn-divider {
+      width: calc(100% + 8px);
+      margin: 0 -4px;
+      height: 1px;
+      flex-shrink: 0;
+      background: linear-gradient(90deg, transparent, rgba(210,120,30,0.45), transparent);
+    }
+
+    .btn-secondary {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      flex: 1;
+      width: 100%;
+    }
+
+    .btn-sec-icon {
+      font-size: 12px;
+      line-height: 1;
+      color: rgba(255,165,50,0.78);
+    }
+
+    .btn-sec-label {
+      font-size: 8px;
+      font-weight: 600;
+      color: rgba(255,165,50,0.72);
+      white-space: nowrap;
+    }
+
+    /* Key 7 tall — extra top-padding to centre content in doubled height */
+    .gk7 { justify-content: center; }
+
+    /* ── Button colour categories ── */
+    .c-device {
+      background: linear-gradient(155deg, #1c3d72 0%, #102347 100%);
+      border: 1px solid rgba(70,130,230,0.28);
+    }
+    .c-media {
+      background: linear-gradient(155deg, #163e25 0%, #0d2317 100%);
+      border: 1px solid rgba(55,160,80,0.26);
+    }
+    .c-source {
+      background: linear-gradient(155deg, #3f2112 0%, #1e1009 100%);
+      border: 1px solid rgba(210,110,30,0.27);
+    }
+    .c-reserved {
+      background: linear-gradient(155deg, #1e1e23 0%, #131316 100%);
+      border: 1px solid rgba(255,255,255,0.055);
+      opacity: 0.38;
+    }
+
+    /* ── Dial caption below device ── */
+    .dial-caption {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      font-size: 11px;
+      color: #3e3e4a;
+    }
+    .dial-caption .sep { color: #25252c; }
+
+    /* ════════════════════════════════════════
+       LEGEND
+    ════════════════════════════════════════ */
+    .legend {
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      color: #555;
+    }
+    .legend-swatch {
+      width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0;
+    }
+
+    /* ════════════════════════════════════════
+       REFERENCE TABLE
+    ════════════════════════════════════════ */
+    .ref-wrap { width: 100%; max-width: 540px; }
+    .ref-wrap h2 {
+      font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px;
+      color: #44444e; font-weight: 600;
+      margin-bottom: 12px; padding-bottom: 8px;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+    }
+    .ref-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .ref-table th {
+      text-align: left; padding: 6px 10px;
+      color: #44444e; font-size: 10px; letter-spacing: 0.5px; text-transform: uppercase;
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+    }
+    .ref-table td {
+      padding: 8px 10px; color: #b0b0bc;
+      border-bottom: 1px solid rgba(255,255,255,0.032);
+      vertical-align: middle;
+    }
+    .ref-table tr:last-child td { border-bottom: none; }
+
+    .key-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 22px; height: 22px; padding: 0 4px; border-radius: 5px;
+      background: rgba(255,255,255,0.07); font-size: 10px; font-weight: 700;
+      color: #888; border: 1px solid rgba(255,255,255,0.1);
+    }
+    .tag {
+      display: inline-block; padding: 2px 7px; border-radius: 4px;
+      font-size: 10px; font-weight: 600;
+    }
+    .tag-press {
+      background: rgba(55,160,80,0.12); color: rgba(100,210,130,0.9);
+      border: 1px solid rgba(55,160,80,0.22);
+    }
+    .tag-hold {
+      background: rgba(210,110,30,0.14); color: rgba(255,175,70,0.9);
+      border: 1px solid rgba(210,110,30,0.25);
+    }
+    .tag-device {
+      background: rgba(70,130,230,0.12); color: rgba(120,170,255,0.9);
+      border: 1px solid rgba(70,130,230,0.22);
+    }
+    .dial-row td {
+      padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.06);
+      color: #55555e; font-size: 11px;
+    }
+
+    .entity-note {
+      font-size: 10px; color: #33333c; text-align: center; letter-spacing: 0.3px;
+    }
+    .entity-note code {
+      color: #3a5a8c; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 10px;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ── Page title ── -->
+  <div class="page-title">
+    <h1>XP-Pen ACK05</h1>
+    <p>KEF LSX II · Home Assistant</p>
+  </div>
+
+  <!-- ════════════════════════════════════════
+       REMOTE VISUAL  (landscape, dial-left)
+  ════════════════════════════════════════ -->
+  <div class="remote-wrap">
+    <div class="remote">
+
+      <div class="usb-port"></div>
+
+      <!-- XP-Pen branding — lower-left beneath dial -->
+      <div class="brand"><span>XP</span><span>pen</span></div>
+
+      <!-- ── Left: dial spacer ── -->
+      <div class="dial-section">
+        <div class="dial-outer">
+          <div class="dial-inner"></div>
+        </div>
+      </div>
+
+      <!-- ── Right: buttons ── -->
+      <div class="btn-section">
+
+        <div class="btn-grid">
+
+          <!-- Row 1: keys 1, 2, 3 + key 7 top -->
+          <div class="btn c-device gk1">
+            <span class="kn">1</span>
+            <span class="btn-icon">🔊</span>
+            <span class="btn-label">KEF LSX II</span>
+          </div>
+
+          <div class="btn c-device gk2">
+            <span class="kn">2</span>
+            <span class="btn-icon">📺</span>
+            <span class="btn-label">Samsung TV</span>
+          </div>
+
+          <div class="btn c-device gk3">
+            <span class="kn">3</span>
+            <span class="btn-icon">🏠</span>
+            <span class="btn-label">Kitchen</span>
+          </div>
+
+          <!-- Row 2: keys 4, 5, 6 + key 7 bottom (tall) -->
+          <div class="btn c-media gk4">
+            <span class="kn">4</span>
+            <span class="btn-icon">⏯</span>
+            <span class="btn-label">Play / Pause</span>
+          </div>
+
+          <div class="btn c-media gk5">
+            <span class="kn">5</span>
+            <span class="btn-icon">⏭</span>
+            <span class="btn-label">Next Track</span>
+          </div>
+
+          <div class="btn c-media gk6">
+            <span class="kn">6</span>
+            <span class="btn-icon">⏮</span>
+            <span class="btn-label">Prev Track</span>
+          </div>
+
+          <!-- Key 7 — tall, spans rows 1+2 on far right -->
+          <div class="btn c-reserved gk7">
+            <span class="kn">7</span>
+            <span class="btn-icon" style="opacity:.3; font-size:15px">○</span>
+            <span class="btn-label" style="opacity:.35; font-size:8px">Reserved</span>
+          </div>
+
+          <!-- Row 3: key 8, key 9 (wide), key 10 — dual-use: press top / hold bottom -->
+          <div class="btn c-source gk8 dual">
+            <span class="kn">8</span>
+            <div class="btn-primary">
+              <span class="btn-icon-text">HDMI</span>
+              <span class="btn-label">ARC</span>
+            </div>
+            <div class="btn-divider"></div>
+            <div class="btn-secondary">
+              <span class="btn-sec-icon">◈</span>
+              <span class="btn-sec-label">Optical</span>
+            </div>
+          </div>
+
+          <!-- Key 9 wide (spans 2 columns) -->
+          <div class="btn c-source gk9 dual">
+            <span class="kn">9</span>
+            <div class="btn-primary">
+              <span class="btn-icon">🎧</span>
+              <span class="btn-label">Aux 3.5mm</span>
+            </div>
+            <div class="btn-divider"></div>
+            <div class="btn-secondary">
+              <span class="btn-sec-icon">ᛒ</span>
+              <span class="btn-sec-label">Bluetooth</span>
+            </div>
+          </div>
+
+          <div class="btn c-source gk10 dual">
+            <span class="kn">10</span>
+            <div class="btn-primary">
+              <span class="btn-icon">⚡</span>
+              <span class="btn-label">USB</span>
+            </div>
+            <div class="btn-divider"></div>
+            <div class="btn-secondary">
+              <span class="btn-sec-icon">📶</span>
+              <span class="btn-sec-label">WiFi</span>
+            </div>
+          </div>
+
+        </div><!-- /btn-grid -->
+      </div><!-- /btn-section -->
+
+    </div><!-- /remote -->
+  </div><!-- /remote-wrap -->
+
+  <!-- Dial annotation -->
+  <div class="dial-caption">
+    <span>↺ &nbsp;Vol −</span>
+    <span class="sep">·</span>
+    <span>Dial press = Mute</span>
+    <span class="sep">·</span>
+    <span>Vol + &nbsp;↻</span>
+  </div>
+
+  <!-- ── Colour legend ── -->
+  <div class="legend">
+    <div class="legend-item">
+      <div class="legend-swatch" style="background:#2256b8; border:1px solid rgba(70,130,230,.4)"></div>
+      Device Select
+    </div>
+    <div class="legend-item">
+      <div class="legend-swatch" style="background:#1e7a38; border:1px solid rgba(55,160,80,.4)"></div>
+      Media Control
+    </div>
+    <div class="legend-item">
+      <div class="legend-swatch" style="background:#8a4214; border:1px solid rgba(210,110,30,.4)"></div>
+      Source Select &thinsp;·&thinsp; <span style="color:rgba(255,175,70,.75)">▲ press &nbsp;/&nbsp; ▼ hold</span>
+    </div>
+  </div>
+
+  <!-- ── Reference table ── -->
+  <div class="ref-wrap">
+    <h2>Quick Reference</h2>
+    <table class="ref-table">
+      <thead>
+        <tr>
+          <th>Key</th>
+          <th>Short Press</th>
+          <th>Long Hold ≥0.5 s</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="key-badge">1</span></td>
+          <td><span class="tag tag-device">KEF LSX II</span></td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">2</span></td>
+          <td><span class="tag tag-device">Samsung TV</span></td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">3</span></td>
+          <td><span class="tag tag-device">Kitchen</span></td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">4</span></td>
+          <td>⏯&ensp;Play / Pause</td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">5</span></td>
+          <td>⏭&ensp;Next Track</td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">6</span></td>
+          <td>⏮&ensp;Prev Track</td>
+          <td style="color:#2e2e38">—</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">7</span></td>
+          <td colspan="2" style="color:#2a2a34">Reserved (tall key, right column)</td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">8</span></td>
+          <td><span class="tag tag-press">HDMI ARC</span></td>
+          <td><span class="tag tag-hold">Optical / Toslink</span></td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">9</span></td>
+          <td><span class="tag tag-press">Aux (3.5 mm)</span></td>
+          <td><span class="tag tag-hold">Bluetooth</span></td>
+        </tr>
+        <tr>
+          <td><span class="key-badge">10</span></td>
+          <td><span class="tag tag-press">USB</span></td>
+          <td><span class="tag tag-hold">WiFi / AirPlay</span></td>
+        </tr>
+        <tr class="dial-row">
+          <td colspan="3">
+            Dial &nbsp;↺ Vol − &nbsp;·&nbsp; ↻ Vol + &nbsp;·&nbsp; Press = Mute / Unmute
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="entity-note">entity · <code>media_player.lsxii</code> · hass-kef-connector</div>
+
+</body>
+</html>
