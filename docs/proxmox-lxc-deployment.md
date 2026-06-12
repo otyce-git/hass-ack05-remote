@@ -34,12 +34,9 @@ The monitor runs in an LXC (TCP access only, no USB passthrough needed).
 ## Step 1: Install dependencies on Proxmox host
 
 ```bash
-# Install Python and HID library
+# Install Python, venv support, and HID library
 apt update
-apt install -y python3 python3-pip libhidapi-hidraw0
-
-# Install Python HID package
-pip3 install hid==1.0.6
+apt install -y python3 python3-venv python3-full libhidapi-hidraw0
 ```
 
 ---
@@ -54,8 +51,12 @@ cd /opt/xppen
 # Copy the repository (or clone from git)
 # Copy: src/, scripts/, requirements-host.txt
 
+# Create virtual environment and install dependencies
+python3 -m venv venv
+venv/bin/pip install -r requirements-host.txt
+
 # Verify the device is detected
-python3 -c "import hid; print(hid.enumerate(0x28BD, 0x0202))"
+venv/bin/python3 -c "import hid; print(hid.enumerate(0x28BD, 0x0202))"
 ```
 
 You should see a list of HID interfaces. If empty, check the USB connection.
@@ -90,10 +91,7 @@ The relay should log: `Relay listening on port 6789. Waiting for container clien
 ```bash
 # Inside the LXC container
 apt update
-apt install -y python3 python3-pip
-
-# Install Python dependencies
-pip3 install python-dotenv==1.0.1 requests==2.31.0
+apt install -y python3 python3-venv python3-full
 ```
 
 ---
@@ -106,7 +104,11 @@ mkdir -p /opt/xppen
 cd /opt/xppen
 
 # Copy the repository (or clone from git)
-# Copy: src/, scripts/, .env.example
+# Copy: src/, scripts/, requirements.txt, .env.example
+
+# Create virtual environment and install dependencies
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
 
 # Create environment file
 cp .env.example /etc/ack05-monitor.env
@@ -167,7 +169,7 @@ when the ACK05 is detected. This driver may:
 
 ```bash
 # Run host_relay.py in debug mode to see which interfaces are used
-LOG_LEVEL=DEBUG python3 src/host_relay.py
+LOG_LEVEL=DEBUG /opt/xppen/venv/bin/python3 src/host_relay.py
 ```
 
 Look for log lines like:
@@ -227,7 +229,7 @@ regardless of boot order.
 | Relay logs "Device not found" | Check USB connection; run `lsusb \| grep 28bd` |
 | Monitor logs "Device not found" | Check relay is running: `systemctl status ack05-relay` |
 | Monitor logs "Connection refused" | Check firewall: `ufw allow 6789/tcp` on Proxmox host |
-| No events in monitor logs | Run relay in debug mode: `LOG_LEVEL=DEBUG python3 src/host_relay.py` |
+| No events in monitor logs | Run relay in debug mode: `LOG_LEVEL=DEBUG /opt/xppen/venv/bin/python3 src/host_relay.py` |
 | Dial press not working | BPF driver may not map it; try disabling BPF (see above) |
 | "Unknown combo" in relay logs | BPF driver mapped a new keycode; add it to `_BUTTON_MAP` in `host_relay.py` |
 
