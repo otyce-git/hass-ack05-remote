@@ -13,6 +13,7 @@ RestartSec=3
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ack05-relay
+LogLevelMax=info
 
 # Environment variables (override in /etc/ack05-relay.env if needed)
 Environment=LOG_LEVEL=INFO

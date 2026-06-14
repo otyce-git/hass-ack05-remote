@@ -13,6 +13,7 @@ RestartSec=3
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ack05-monitor
+LogLevelMax=info
 
 # Environment file (copy .env.example to /etc/ack05-monitor.env and edit)
 EnvironmentFile=/etc/ack05-monitor.env
