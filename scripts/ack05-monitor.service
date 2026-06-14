@@ -10,10 +10,9 @@ WorkingDirectory=/opt/xppen
 ExecStart=/opt/xppen/venv/bin/python3 /opt/xppen/src/monitor.py
 Restart=always
 RestartSec=3
-StandardOutput=journal
-StandardError=journal
+StandardOutput=append:/var/log/ack05-monitor.log
+StandardError=append:/var/log/ack05-monitor.log
 SyslogIdentifier=ack05-monitor
-LogLevelMax=info
 
 # Environment file (copy .env.example to /etc/ack05-monitor.env and edit)
 EnvironmentFile=/etc/ack05-monitor.env
