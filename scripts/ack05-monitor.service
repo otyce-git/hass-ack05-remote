@@ -16,6 +16,7 @@ SyslogIdentifier=ack05-monitor
 
 # Environment file (copy .env.example to /etc/ack05-monitor.env and edit)
 EnvironmentFile=/etc/ack05-monitor.env
+Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target

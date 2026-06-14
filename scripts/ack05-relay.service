@@ -17,6 +17,7 @@ SyslogIdentifier=ack05-relay
 # Environment variables (override in /etc/ack05-relay.env if needed)
 Environment=LOG_LEVEL=INFO
 Environment=ACK05_RELAY_PORT=6789
+Environment=PYTHONUNBUFFERED=1
 
 # Security hardening
 NoNewPrivileges=true
