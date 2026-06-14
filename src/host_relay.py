@@ -270,21 +270,26 @@ def _read_vendor_interface(path: bytes, stop: threading.Event) -> None:
                         action  = "pressed" if (cur_buttons & (1 << bit)) else "released"
                         _event_queue.put({"type": "key", "index": btn_idx,
                                           "action": action, "ts": ts})
+                        log.info("KEY %d %s", btn_idx, action)
                 prev_buttons = cur_buttons
 
                 # ── Dial rotation ─────────────────────────────────────────────
                 delta_raw = data[7]
                 if delta_raw == 0x01:
                     _event_queue.put({"type": "dial", "delta":  1, "ts": ts})
+                    log.info("DIAL clockwise Δ+1")
                 elif delta_raw != 0x00:
                     _event_queue.put({"type": "dial", "delta": -1, "ts": ts})
+                    log.info("DIAL counter-clockwise Δ-1")
 
                 # ── Dial center press ─────────────────────────────────────────
                 dial_pressed_now = bool(data[3] & 0x04)
                 if dial_pressed_now and not prev_dial_pressed:
                     _event_queue.put({"type": "dial_press", "action": "pressed",  "ts": ts})
+                    log.info("DIAL press")
                 elif not dial_pressed_now and prev_dial_pressed:
                     _event_queue.put({"type": "dial_press", "action": "released", "ts": ts})
+                    log.info("DIAL release")
                 prev_dial_pressed = dial_pressed_now
 
             elif sub == _VENDOR_SUB_BATTERY:
