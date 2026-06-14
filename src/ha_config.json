@@ -8,7 +8,12 @@
     {
       "entity_id": "media_player.tv",
       "name": "TV",
-      "key": 2
+      "key": 2,
+      "apps": [
+        "Plex",
+        "Netflix",
+        "Apple TV"
+      ]
     },
     {
       "entity_id": "media_player.kitchen",
@@ -30,8 +35,9 @@
       "description": "Previous Track"
     },
     "7": {
-      "action": "reserved",
-      "description": "Reserved"
+      "action": "cycle_apps",
+      "description": "Cycle through apps (Plex, Netflix, Apple TV)",
+      "require_device_on": true
     },
     "8": {
       "action": "select_source",

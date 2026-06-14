@@ -50,6 +50,7 @@ _media_players: list[dict] = []
 _key_mapping: dict = {}
 _dial_mapping: dict = {}
 _ha_client: HomeAssistantClient | None = None
+_current_app_index: dict[str, int] = {}  # Track current app per device
 
 
 def _ts(epoch: float) -> str:
@@ -141,18 +142,120 @@ def _select_device(key_index: int) -> None:
                 f"[{_ts(time.time())}]  DEVICE SELECTED: {device['name']}",
                 flush=True,
             )
+            
+            # Turn on TV if it's off (only for key 2)
+            if key_index == 2 and _ha_client:
+                try:
+                    state = _ha_client.get_state(device["entity_id"])
+                    if state.get("state") == "off":
+                        log.info(f"TV is off, turning on...")
+                        _ha_client.turn_on(device["entity_id"])
+                        print(
+                            f"[{_ts(time.time())}]  TV POWER: Turning on",
+                            flush=True,
+                        )
+                except Exception as e:
+                    log.warning(f"Could not check/turn on TV: {e}")
+            
             return
 
     log.warning(f"No device mapped to KEY {key_index}")
 
 
-def _dispatch_action(action: str, entity_id: str, press_type: str = "short") -> None:
+def _cycle_apps(entity_id: str, device_config: dict) -> None:
+    """Cycle through configured apps for a device.
+
+    Args:
+        entity_id: Target media player entity ID
+        device_config: Device configuration with apps list
+    """
+    if not _ha_client:
+        log.warning("HA client not initialized, skipping app cycle")
+        return
+
+    apps = device_config.get("apps", [])
+    if not apps:
+        log.warning(f"No apps configured for {entity_id}")
+        return
+
+    # Check if device is on
+    try:
+        state = _ha_client.get_state(entity_id)
+        if state.get("state") == "off":
+            log.info(f"Device is off, skipping app cycle")
+            print(
+                f"[{_ts(time.time())}]  APP CYCLE: Skipped (device off)",
+                flush=True,
+            )
+            return
+    except Exception as e:
+        log.warning(f"Could not check device state: {e}")
+
+    # Get current app index for this device
+    current_index = _current_app_index.get(entity_id, -1)
+
+    # Cycle to next app
+    next_index = (current_index + 1) % len(apps)
+    next_app = apps[next_index]
+
+    # Update tracking
+    _current_app_index[entity_id] = next_index
+
+    # Select the app
+    log.info(f"Cycling to app: {next_app} ({next_index + 1}/{len(apps)})")
+    print(
+        f"[{_ts(time.time())}]  APP CYCLE: {next_app} ({next_index + 1}/{len(apps)})",
+        flush=True,
+    )
+
+    # Try select_source first, fall back to remote command if needed
+    try:
+        _ha_client.select_source(entity_id, next_app)
+    except Exception as e:
+        log.warning(f"select_source failed, trying remote command: {e}")
+        # Fallback to remote command
+        _launch_app_via_remote(entity_id, next_app)
+
+
+def _launch_app_via_remote(entity_id: str, app_name: str) -> None:
+    """Launch app using remote.send_command as fallback.
+
+    Args:
+        entity_id: Target media player entity ID
+        app_name: Name of the app to launch
+    """
+    if not _ha_client:
+        log.warning("HA client not initialized, cannot launch app via remote")
+        return
+
+    # Map app names to remote commands
+    # These are common Samsung TV remote keys for apps
+    app_commands = {
+        'Netflix': 'KEY_NETFLIX',
+        'Plex': 'KEY_APPS',  # Opens app launcher, user needs to navigate
+        'Apple TV': 'KEY_APPS'  # Opens app launcher, user needs to navigate
+    }
+
+    if app_name in app_commands:
+        try:
+            # Try to use remote.tv entity
+            remote_entity = entity_id.replace('media_player.', 'remote.')
+            _ha_client.send_remote_command(remote_entity, app_commands[app_name])
+            log.info(f"Launched {app_name} via remote command")
+        except Exception as e:
+            log.error(f"Failed to launch {app_name} via remote: {e}")
+    else:
+        log.warning(f"No remote command mapping for app: {app_name}")
+
+
+def _dispatch_action(action: str, entity_id: str, press_type: str = "short", device_config: dict = None) -> None:
     """Dispatch an action to Home Assistant.
 
     Args:
         action: Action name (e.g., "play_pause", "volume_up", "select_source")
         entity_id: Target media player entity ID
         press_type: "short" or "long" (for select_source with short_source/long_source)
+        device_config: Device configuration dict (required for cycle_apps)
     """
     if not _ha_client:
         log.warning(f"HA client not initialized, skipping action: {action}")
@@ -173,6 +276,11 @@ def _dispatch_action(action: str, entity_id: str, press_type: str = "short") -> 
     elif action == "select_source":
         # Note: caller should pass source via the mapping
         log.debug(f"select_source action without source source specified")
+    elif action == "cycle_apps":
+        if device_config:
+            _cycle_apps(entity_id, device_config)
+        else:
+            log.warning("cycle_apps action requires device_config")
     elif action == "reserved":
         log.debug(f"Reserved action: {action}")
     else:
@@ -205,12 +313,28 @@ def _handle_key_event(event: KeyEvent) -> None:
 
         action = _key_mapping.get(str(event.index), {}).get("action")
         if action:
+            # Check if action requires device to be on
+            action_config = _key_mapping.get(str(event.index), {})
+            if action_config.get("require_device_on", False):
+                try:
+                    state = _ha_client.get_state(current_device["entity_id"])
+                    if state.get("state") == "off":
+                        log.info(f"Device is off, skipping action: {action}")
+                        print(
+                            f"[{_ts(event.timestamp)}]  KEY {event.index:<3}  pressed  "
+                            f"({current_device['name']}: {action} - skipped, device off)",
+                            flush=True,
+                        )
+                        return
+                except Exception as e:
+                    log.warning(f"Could not check device state: {e}")
+            
             print(
                 f"[{_ts(event.timestamp)}]  KEY {event.index:<3}  pressed  "
                 f"({current_device['name']}: {action})",
                 flush=True,
             )
-            _dispatch_action(action, current_device["entity_id"])
+            _dispatch_action(action, current_device["entity_id"], device_config=current_device)
         else:
             print(f"[{_ts(event.timestamp)}]  KEY {event.index:<3}  pressed", flush=True)
 

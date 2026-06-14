@@ -248,3 +248,28 @@ class HomeAssistantClient:
             log.info(f"Selected source on {entity_id}: {source}")
         except Exception as e:
             log.error(f"Failed to select source '{source}' on {entity_id}: {e}")
+
+    def turn_on(self, entity_id: str) -> None:
+        """Turn on media player.
+
+        Args:
+            entity_id: Target media player entity ID
+        """
+        try:
+            self.call_service("media_player.turn_on", entity_id)
+            log.info(f"Turned on: {entity_id}")
+        except Exception as e:
+            log.error(f"Failed to turn on {entity_id}: {e}")
+
+    def send_remote_command(self, entity_id: str, command: str) -> None:
+        """Send remote command to TV.
+
+        Args:
+            entity_id: Target remote entity ID (e.g., 'remote.tv')
+            command: Remote command to send (e.g., 'KEY_NETFLIX')
+        """
+        try:
+            self.call_service("remote.send_command", entity_id, command=command)
+            log.info(f"Sent remote command: {command} to {entity_id}")
+        except Exception as e:
+            log.error(f"Failed to send remote command to {entity_id}: {e}")
