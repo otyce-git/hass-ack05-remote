@@ -13,122 +13,73 @@ Controls **KEF LSX II** speakers and a **Samsung TV** via Home Assistant using t
 
 ---
 
-## Current Key Layout
-
-Keys 1–3 select the active device. Keys 4–10 and the dial then act on that device.
-
-### Key 1 selected — KEF LSX II
-
-| Input | Action |
-|-------|--------|
-| Key 4 | Play/Pause |
-| Key 5 | Next Track |
-| Key 6 | Previous Track |
-| Key 7 | *(reserved)* |
-| Key 8 short | Source → HDMI ARC |
-| Key 8 long | Source → Optical |
-| Key 9 short | Source → Aux (3.5mm) |
-| Key 9 long | Source → Bluetooth |
-| Key 10 short | Source → USB |
-| Key 10 long | Source → WiFi/AirPlay |
-| Dial CW | Volume +2% |
-| Dial CCW | Volume −2% |
-| Dial press | Toggle Mute |
-
-### Key 2 selected — Samsung TV *(planned)*
-
-| Input | Action |
-|-------|--------|
-| Key 4 | Play/Pause |
-| Key 5 | Volume Up |
-| Key 6 | Volume Down |
-| Key 7 | Launch Netflix |
-| Key 8 | Navigate Up |
-| Key 9 | Navigate Down |
-| Key 10 | Select/Enter |
-| Dial CW | Navigate Right |
-| Dial CCW | Navigate Left |
-| Dial press | Back |
-
----
-
 ## Architecture
 
-The ACK05 USB receiver cannot be read inside Docker Desktop on macOS (IOKit
-exclusive access). A **host-side relay** reads the HID device and forwards
-events over TCP to the container:
+The system consists of two components:
+
+1. **Relay** (`src/host_relay.py`) - Runs on a machine with direct USB access to the ACK05 receiver
+2. **Monitor** (`src/monitor.py`) - Connects to the relay via TCP and dispatches events to Home Assistant
 
 ```
-macOS host                          Docker container
-──────────────────────────────────────────────────────────────
-src/host_relay.py                   src/hid_reader.py
-  hid library → 0xf0 reports   →   TCP:6789 → JSON events  →  src/monitor.py
-  broadcast JSON lines              KeyEvent/DialEvent               ↓
-                                                              src/ha_client.py
-                                                              HA REST API → speakers/TV
+USB Device → Relay (TCP:6789) → Monitor → Home Assistant
 ```
 
-### File roles
+### File Roles
 
 | File | Runs on | Purpose |
 |---|---|---|
-| `src/host_relay.py` | macOS host | Reads HID, decodes reports, broadcasts JSON over TCP:6789 |
-| `src/hid_reader.py` | Container | TCP client; parses JSON into typed events |
-| `src/monitor.py` | Container | Dispatches events to HA actions |
-| `src/ha_client.py` | Container | Home Assistant REST API wrapper |
-| `src/ha_config.json` | Container | Key/dial mappings and entity IDs |
+| `src/host_relay.py` | USB host | Reads HID, decodes reports, broadcasts JSON over TCP:6789 |
+| `src/hid_reader.py` | Monitor host | TCP client; parses JSON into typed events |
+| `src/monitor.py` | Monitor host | Dispatches events to HA actions |
+| `src/ha_client.py` | Monitor host | Home Assistant REST API wrapper |
+| `src/ha_config.json` | Monitor host | Key/dial mappings and entity IDs |
 
 ---
 
-## Quick Start (macOS + Docker Desktop)
+## Deployment
 
-### Prerequisites
+Choose your platform:
 
-- Docker Desktop with [USB/IP support](https://docs.docker.com/desktop/features/usbip/) enabled
-- Home Assistant running on the local network
-- KEF LSX II added to HA via [hass-kef-connector](https://github.com/N0ciple/hass-kef-connector) (HACS)
-- Samsung TV added to HA via the built-in Samsung Smart TV integration *(for TV control)*
+| Platform | Use Case | Complexity | Init System |
+|----------|----------|------------|-------------|
+| [macOS](deploy/macos/README.md) | Development | Low | Manual |
+| [Proxmox Host](deploy/proxmox-host/README.md) | Production relay | Medium | systemd |
+| [Debian LXC](deploy/debian-lxc/README.md) | Production monitor | Medium | systemd |
+| [Alpine LXC](deploy/alpine-lxc/README.md) | Production monitor | Medium | OpenRC |
+| [Docker](deploy/docker/README.md) | Containerized | Low | Docker |
 
-### 1. Copy and populate the environment file
+See [deploy/README.md](deploy/README.md) for detailed platform comparison and recommendations.
 
-```bash
-cp .env.example .env
-# Edit .env: set HA_HOST, HA_TOKEN
-```
+### Recommended Production Setup
 
-### 2. Build and start the container
+- **Proxmox Host** for the relay (direct USB access)
+- **Debian LXC** or **Alpine LXC** for the monitor (isolated, lightweight)
 
-```bash
-docker compose build
-docker compose up -d
-```
+---
 
-### 3. Start the host relay on macOS
+## Key Layout
 
-```bash
-python3 src/host_relay.py
-```
+See [docs/key-layout.md](docs/key-layout.md) for complete button mappings.
 
-> The relay must run on the macOS host (not inside Docker) because it reads the
-> HID device directly via the `hid` library.
-
-### 4. Attach the USB receiver
-
-Use Docker Desktop → USB/IP to attach the ACK05 wireless USB receiver to the
-running container, or leave it on the Mac (the relay handles it).
+**Quick reference:**
+- Keys 1–3: Select active device
+- Keys 4–10: Device-specific actions (play/pause, source selection, etc.)
+- Dial: Volume control (CW/CCW) and mute (press)
 
 ---
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|---|---|---|
-| `HA_HOST` | — | Home Assistant IP or hostname (e.g. `192.168.1.105`) |
-| `HA_PORT` | `8123` | Home Assistant port |
-| `HA_TOKEN` | — | Long-lived access token (from HA → Profile → Security) |
-| `ACK05_RELAY_HOST` | — | `host:port` of the relay (`host.docker.internal:6789`) |
-| `ACK05_RELAY_PORT` | `6789` | Port the relay listens on |
-| `LOG_LEVEL` | `INFO` | Python logging level |
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `HA_HOST` | Yes | Home Assistant IP or hostname |
+| `HA_PORT` | No | Home Assistant port (default: 8123) |
+| `HA_TOKEN` | Yes | Long-lived access token |
+| `ACK05_RELAY_HOST` | Monitor only | Relay host IP (default: localhost) |
+| `ACK05_RELAY_PORT` | No | Relay port (default: 6789) |
+| `LOG_LEVEL` | No | Logging level (default: INFO) |
+
+See `.env.example` for a template.
 
 ---
 
@@ -142,12 +93,48 @@ running container, or leave it on the Mac (the relay handles it).
 
 ---
 
-## Linux / Proxmox Deployment
+## Development
 
-See [`docs/proxmox-lxc-deployment.md`](docs/proxmox-lxc-deployment.md) for running
-`host_relay.py` on a Proxmox host with the container in an LXC.
+For local development on macOS:
 
 ```bash
-docker compose up -d
+# Install dependencies
+pip3 install -r requirements.txt
+pip3 install -r deploy/proxmox-host/requirements-host.txt
+
+# Configure environment
+cp .env.example .env
+nano .env
+
+# Start relay (in one terminal)
+python3 src/host_relay.py
+
+# Start monitor (in another terminal)
+python3 src/monitor.py
 ```
 
+See [deploy/macos/README.md](deploy/macos/README.md) for full development guide.
+
+---
+
+## Documentation
+
+- [Key Layout](docs/key-layout.md) - Button mappings and customization
+- [Architecture](docs/architecture.md) - System design and event flow
+- [Deployment Guide](deploy/README.md) - Platform comparison and setup guides
+- [Platform Template](deploy/TEMPLATE.md) - Guidelines for adding new platforms
+
+---
+
+## Troubleshooting
+
+- **Relay issues**: Check [Proxmox Host](deploy/proxmox-host/README.md) or [macOS](deploy/macos/README.md) troubleshooting sections
+- **Monitor issues**: Check your platform's README troubleshooting section
+- **Home Assistant issues**: Run `scripts/diagnose_ha_sources.py` to test connectivity
+- **General issues**: See [deploy/README.md](deploy/README.md) for common problems
+
+---
+
+## License
+
+This project is provided as-is for personal use.
