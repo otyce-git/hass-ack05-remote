@@ -30,7 +30,7 @@ class CircuitBreaker:
 
     After `failure_threshold` consecutive failures, the breaker opens and
     all calls fail immediately (no network wait). After `cooldown` seconds,
-    it half-opens to test connectivity.
+    it half-opens — allowing exactly one probe to test connectivity.
     """
 
     def __init__(self, failure_threshold: int = 3, cooldown: float = 30.0) -> None:
@@ -38,22 +38,31 @@ class CircuitBreaker:
         self._cooldown = cooldown
         self._failures = 0
         self._last_failure: float = 0.0
+        self._half_open = False
 
-    @property
-    def is_open(self) -> bool:
+    def check_open(self) -> bool:
+        """Return True if the breaker is open (requests should be rejected).
+
+        Side-effect free — does not mutate state. Call `record_*` to
+        transition between states.
+        """
+        if self._half_open:
+            return False  # Allow one probe
         if self._failures < self._threshold:
             return False
         if time.monotonic() - self._last_failure > self._cooldown:
-            self._failures = 0  # Half-open: allow one probe
+            self._half_open = True  # Transition to half-open
             return False
         return True
 
     def record_success(self) -> None:
         self._failures = 0
+        self._half_open = False
 
     def record_failure(self) -> None:
         self._failures += 1
         self._last_failure = time.monotonic()
+        self._half_open = False  # Re-open immediately on failure
 
 
 class HomeAssistantClient:
@@ -80,6 +89,7 @@ class HomeAssistantClient:
 
         # Lazy-initialized on first use
         self._session: aiohttp.ClientSession | None = None
+        self._session_lock = asyncio.Lock()
         self.base_url: str = ""
 
         # Rate limiting via semaphore (replaces token-bucket RateLimiter)
@@ -91,22 +101,36 @@ class HomeAssistantClient:
     # ── Lazy initialization ────────────────────────────────────────────────
 
     async def _ensure_session(self) -> None:
-        """Create session and resolve base URL on first use (lazy init)."""
+        """Create session and resolve base URL on first use (lazy init).
+
+        Thread-safe via asyncio.Lock — only one session is ever created.
+        """
         if self._session is not None:
             return
 
-        ssl_context: ssl.SSLContext | bool = False
-        if self.verify_ssl is True:
-            ssl_context = True  # aiohttp uses True for default SSL context
-        elif isinstance(self.verify_ssl, str):
-            ssl_context = ssl.create_default_context(cafile=self.verify_ssl)
+        async with self._session_lock:
+            if self._session is not None:
+                return  # Double-check after acquiring lock
 
-        connector = aiohttp.TCPConnector(ssl=ssl_context if self.use_ssl else False)
-        self._session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=self.timeout,
-        )
-        self.base_url = await self._resolve_base_url()
+            ssl_context: ssl.SSLContext | bool = False
+            if self.use_ssl:
+                if self.verify_ssl is True:
+                    ssl_context = True  # aiohttp uses True for default SSL
+                elif isinstance(self.verify_ssl, str):
+                    ssl_context = ssl.create_default_context(cafile=self.verify_ssl)
+                else:
+                    # verify_ssl=False: use TLS but skip certificate verification
+                    ctx = ssl.create_default_context()
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    ssl_context = ctx
+
+            connector = aiohttp.TCPConnector(ssl=ssl_context if self.use_ssl else False)
+            self._session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=self.timeout,
+            )
+            self.base_url = await self._resolve_base_url()
 
     async def _resolve_base_url(self) -> str:
         """Determine the working base URL, trying HTTPS first if enabled."""
@@ -126,7 +150,7 @@ class HomeAssistantClient:
                 log.warning("HTTPS connection failed (%s), falling back to HTTP", e)
 
         http_url = f"http://{self.host}:{self.port}/api"
-        log.info("Using HTTP: %s", http_url)
+        log.warning("Using HTTP (untested): %s", http_url)
         return http_url
 
     async def close(self) -> None:
@@ -146,7 +170,7 @@ class HomeAssistantClient:
             CircuitBreakerOpen: If HA is unreachable and breaker is open.
             aiohttp.ClientError: On connection/HTTP errors.
         """
-        if self._breaker.is_open:
+        if self._breaker.check_open():
             raise CircuitBreakerOpenError(
                 f"Home Assistant unreachable (circuit breaker open "
                 f"after {self._breaker._failures} failures)"
@@ -167,12 +191,21 @@ class HomeAssistantClient:
                     method=method, url=url, headers=headers, json=data,
                 ) as response:
                     response.raise_for_status()
-                    result: dict[str, Any] = await response.json() if response.content_length != 0 else {}
+                    try:
+                        result: dict[str, Any] = await response.json()
+                    except (aiohttp.ContentTypeError, ValueError):
+                        result = {}
                     self._breaker.record_success()
                     return result
             except aiohttp.ClientResponseError as e:
                 self._breaker.record_failure()
-                log.error("API error: %s %s — %s", e.status, e.message, await e.response.text() if hasattr(e, 'response') else '')
+                body = ""
+                if e.response is not None:
+                    try:
+                        body = await e.response.text()
+                    except Exception:
+                        body = "(body unavailable)"
+                log.error("API error: %s %s — %s", e.status, e.message, body)
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 self._breaker.record_failure()

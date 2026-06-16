@@ -5,7 +5,7 @@ Reads HID reports from the XP-Pen ACK05 (VID 0x28BD / PID 0x0202) and
 forwards decoded events as JSON lines over TCP.
 
 Async implementation using asyncio with structured concurrency (TaskGroup).
-HID reads run in a thread executor since hidapi is a blocking C library.
+HID reads and enumeration run in a thread executor since hidapi is blocking C.
 
 Usage:
     python3 src/host_relay.py
@@ -251,9 +251,10 @@ async def _hid_supervisor(queue: asyncio.Queue[dict]) -> None:
     all sibling readers are cancelled and the group restarts.
     """
     import hid
+    loop = asyncio.get_running_loop()
 
     while True:
-        interfaces = hid.enumerate(VID, PID)
+        interfaces = await loop.run_in_executor(None, hid.enumerate, VID, PID)
         if not interfaces:
             log.warning("Device not found (VID=%04X PID=%04X). Retrying…", VID, PID)
             await asyncio.sleep(RECONNECT_DELAY)
@@ -300,7 +301,7 @@ async def _hid_supervisor(queue: asyncio.Queue[dict]) -> None:
         # Wait until device disappears or a reader task dies
         async def _poll_device() -> None:
             while True:
-                if not hid.enumerate(VID, PID):
+                if not await loop.run_in_executor(None, hid.enumerate, VID, PID):
                     log.warning("Device disconnected.")
                     return
                 await asyncio.sleep(DEVICE_POLL_INTERVAL)
@@ -322,7 +323,10 @@ async def _hid_supervisor(queue: asyncio.Queue[dict]) -> None:
 # ── Broadcast ────────────────────────────────────────────────────────────────
 
 async def _broadcast(queue: asyncio.Queue[dict], clients: list[asyncio.StreamWriter]) -> None:
-    """Pop events from the queue and send to all connected clients."""
+    """Pop events from the queue and send to all connected clients.
+
+    Writes to all clients in parallel so one slow client doesn't block others.
+    """
     while True:
         event = await queue.get()
 
@@ -332,23 +336,38 @@ async def _broadcast(queue: asyncio.Queue[dict], clients: list[asyncio.StreamWri
             log.error("Event not JSON-serializable: %s, skipping", e)
             continue
 
-        dead: list[asyncio.StreamWriter] = []
-        for writer in clients:
+        # Snapshot client list to avoid mutation-during-iteration issues
+        writers = list(clients)
+        if not writers:
+            continue
+
+        # Write to all clients first (non-blocking), then drain in parallel
+        drain_tasks = []
+        for writer in writers:
             try:
                 writer.write(line)
-                await writer.drain()
+                drain_tasks.append(writer)
             except Exception:
-                dead.append(writer)
+                _remove_client(clients, writer)
 
-        for writer in dead:
-            if writer in clients:
-                clients.remove(writer)
-            try:
-                writer.close()
-            except Exception:
-                pass
-        if dead:
-            log.info("%d client(s) removed (disconnected).", len(dead))
+        if drain_tasks:
+            results = await asyncio.gather(
+                *(w.drain() for w in drain_tasks),
+                return_exceptions=True,
+            )
+            for writer, result in zip(drain_tasks, results):
+                if isinstance(result, Exception):
+                    _remove_client(clients, writer)
+
+
+def _remove_client(clients: list[asyncio.StreamWriter], writer: asyncio.StreamWriter) -> None:
+    """Remove and close a client writer."""
+    if writer in clients:
+        clients.remove(writer)
+    try:
+        writer.close()
+    except Exception:
+        pass
 
 
 # ── Client handler ───────────────────────────────────────────────────────────
@@ -431,10 +450,8 @@ async def _handle_client(
     except Exception:
         pass
     finally:
-        if writer in clients:
-            clients.remove(writer)
+        _remove_client(clients, writer)
         try:
-            writer.close()
             await writer.wait_closed()
         except Exception:
             pass
@@ -448,6 +465,14 @@ async def main_async() -> None:
     else:
         log.warning("No ACK05_RELAY_SECRET set — relay has NO authentication.")
 
+    loop = asyncio.get_running_loop()
+
+    def _sigint() -> None:
+        log.info("Shutting down…")
+
+    loop.add_signal_handler(signal.SIGINT, _sigint)
+    loop.add_signal_handler(signal.SIGTERM, _sigint)
+
     queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=_EVENT_QUEUE_MAXSIZE)
     clients: list[asyncio.StreamWriter] = []
 
@@ -457,35 +482,25 @@ async def main_async() -> None:
     )
     log.info("Relay listening on %s:%d. Waiting for clients…", RELAY_BIND, RELAY_PORT)
 
-    async with asyncio.TaskGroup() as tg:
-        tg.create_task(_hid_supervisor(queue))
-        tg.create_task(_broadcast(queue, clients))
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_hid_supervisor(queue))
+            tg.create_task(_broadcast(queue, clients))
+            # Wait for signal
+            await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        pass
 
-        # Keep server alive until cancelled
-        await asyncio.Event().wait()
-
+    # Shutdown: close all clients, then the server
+    for writer in list(clients):
+        _remove_client(clients, writer)
     server.close()
     await server.wait_closed()
     log.info("Relay stopped.")
 
 
 def main() -> None:
-    loop = asyncio.new_event_loop()
-    main_task = loop.create_task(main_async())
-
-    def _sigint() -> None:
-        log.info("Shutting down…")
-        main_task.cancel()
-
-    loop.add_signal_handler(signal.SIGINT, _sigint)
-    loop.add_signal_handler(signal.SIGTERM, _sigint)
-
-    try:
-        loop.run_until_complete(main_task)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        loop.close()
+    asyncio.run(main_async())
 
 
 if __name__ == "__main__":

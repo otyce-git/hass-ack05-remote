@@ -41,13 +41,14 @@ _RELAY_SECRET: str = os.getenv("ACK05_RELAY_SECRET", "")
 _MAX_EVENT_AGE = 2.0
 _MAX_HANDSHAKE_BYTES = 4096
 _MAX_LEFTOVER_BYTES = 65536
+_EVENT_QUEUE_MAXSIZE = 256
 
 _MIN_KEY_INDEX = 1
 _MAX_KEY_INDEX = 10
 _MAX_DIAL_DELTA = 10
 
 
-# ── Event types (unchanged) ──────────────────────────────────────────────────
+# ── Event types ──────────────────────────────────────────────────────────────
 
 @dataclass
 class KeyEvent:
@@ -80,22 +81,31 @@ class ConnState(Enum):
     CONNECTED = auto()
 
 
-# ── HID report decoding (unchanged) ──────────────────────────────────────────
+# ── HID report decoding ──────────────────────────────────────────────────────
 
 def _signed_byte(value: int) -> int:
     return value - 256 if value > 127 else value
 
 
 def _decode_hid_report(data: List[int]) -> Optional[Event]:
+    """Decode a raw HID report into a typed event.
+
+    Direct mode (macOS) report layout:
+      Report 0x06 — button event
+        byte[0] = 0x06 (report ID)
+        byte[1] = button index (1–10 = press, 0 = release)
+      Report 0x08 — dial turn
+        byte[1] = signed delta
+    """
     if not data or data[0] == 0:
         return None
-    ts = time.time()
+    ts = time.monotonic()
     report_id = data[0]
 
     if report_id == _REPORT_BUTTON and len(data) >= 2:
         button = data[1]
         if button == 0:
-            return None
+            return None  # Release indicator — handled by pressed_keys tracking
         return KeyEvent(index=button, action="pressed", timestamp=ts)
 
     if report_id == _REPORT_DIAL and len(data) >= 2:
@@ -107,12 +117,12 @@ def _decode_hid_report(data: List[int]) -> Optional[Event]:
     return None
 
 
-# ── Relay event validators (unchanged) ───────────────────────────────────────
+# ── Relay event validators ───────────────────────────────────────────────────
 
 def _validate_key_event(obj: dict) -> Optional[KeyEvent]:
     index = obj.get("index")
     action = obj.get("action")
-    ts = obj.get("ts", time.time())
+    ts = obj.get("ts", time.monotonic())
 
     if not isinstance(index, int) or not isinstance(action, str):
         return None
@@ -128,7 +138,7 @@ def _validate_key_event(obj: dict) -> Optional[KeyEvent]:
 
 def _validate_dial_event(obj: dict) -> Optional[DialEvent]:
     delta = obj.get("delta")
-    ts = obj.get("ts", time.time())
+    ts = obj.get("ts", time.monotonic())
 
     if not isinstance(delta, (int, float)):
         return None
@@ -144,7 +154,7 @@ def _validate_dial_event(obj: dict) -> Optional[DialEvent]:
 
 def _validate_dial_press_event(obj: dict) -> Optional[DialPressEvent]:
     action = obj.get("action")
-    ts = obj.get("ts", time.time())
+    ts = obj.get("ts", time.monotonic())
 
     if not isinstance(action, str):
         return None
@@ -169,7 +179,7 @@ class ACK05Reader:
     """
 
     def __init__(self) -> None:
-        self._q: asyncio.Queue[Event] = asyncio.Queue()
+        self._q: asyncio.Queue[Event] = asyncio.Queue(maxsize=_EVENT_QUEUE_MAXSIZE)
         self._state = ConnState.DISCONNECTED
         self._use_relay = bool(_RELAY_ADDR)
         self._tasks: list[asyncio.Task[None]] = []
@@ -190,7 +200,7 @@ class ACK05Reader:
 
         Idempotent — safe to call multiple times.
         """
-        if self._state == ConnState.CONNECTED:
+        if self._state in (ConnState.CONNECTING, ConnState.CONNECTED):
             return len(self._tasks)
 
         self._state = ConnState.CONNECTING
@@ -207,7 +217,8 @@ class ACK05Reader:
 
         # Direct HID mode — hidapi is blocking, run in thread executor
         import hid
-        interfaces = hid.enumerate(XPPEN_VID, ACK05_PID)
+        loop = asyncio.get_running_loop()
+        interfaces = await loop.run_in_executor(None, hid.enumerate, XPPEN_VID, ACK05_PID)
         if not interfaces:
             self._state = ConnState.DISCONNECTED
             return 0
@@ -228,7 +239,6 @@ class ACK05Reader:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
-        # Drain queue
         while not self._q.empty():
             try:
                 self._q.get_nowait()
@@ -243,16 +253,14 @@ class ACK05Reader:
         return self
 
     async def __anext__(self) -> Event:
-        try:
-            return await self._q.get()
-        except asyncio.CancelledError:
-            raise StopAsyncIteration
+        return await self._q.get()
 
     async def is_device_present(self) -> bool:
         if self._use_relay:
             return any(not t.done() for t in self._tasks)
         import hid
-        return bool(hid.enumerate(XPPEN_VID, ACK05_PID))
+        loop = asyncio.get_running_loop()
+        return bool(await loop.run_in_executor(None, hid.enumerate, XPPEN_VID, ACK05_PID))
 
     # ── Direct HID reader (runs in thread executor) ────────────────────────
 
@@ -262,12 +270,13 @@ class ACK05Reader:
         loop = asyncio.get_running_loop()
 
         try:
-            dev = await loop.run_in_executor(
-                None,
-                lambda: _open_hid_device(path)
-            )
-        except Exception:
+            dev = await loop.run_in_executor(None, lambda: _open_hid_device(path))
+        except Exception as exc:
+            log.warning("Failed to open HID device %s: %s", path, exc)
             return
+
+        # Track pressed keys for release synthesis
+        pressed_keys: dict[int, float] = {}
 
         try:
             while self._state != ConnState.DISCONNECTED:
@@ -278,17 +287,44 @@ class ACK05Reader:
                 except Exception:
                     break
                 if not data or all(b == 0 for b in data):
-                    await asyncio.sleep(0)  # Yield to event loop
+                    await asyncio.sleep(0)
                     continue
 
                 ev = _decode_hid_report(list(data))
                 if ev is not None:
-                    await self._q.put(ev)
+                    if isinstance(ev, KeyEvent) and ev.action == "pressed":
+                        # If a different key was already pressed, synthesize release
+                        if pressed_keys and ev.index not in pressed_keys:
+                            for old_key, press_ts in list(pressed_keys.items()):
+                                rel_ev = KeyEvent(
+                                    index=old_key, action="released",
+                                    timestamp=time.monotonic(),
+                                    duration=time.monotonic() - press_ts,
+                                )
+                                await self._enqueue(rel_ev)
+                            pressed_keys.clear()
+                        pressed_keys[ev.index] = ev.timestamp
+                    await self._enqueue(ev)
         finally:
+            # Synthesize release for any still-pressed keys
+            now = time.monotonic()
+            for key_idx, press_ts in pressed_keys.items():
+                rel_ev = KeyEvent(
+                    index=key_idx, action="released",
+                    timestamp=now, duration=now - press_ts,
+                )
+                await self._enqueue(rel_ev)
             try:
                 await loop.run_in_executor(None, dev.close)
             except Exception:
                 pass
+
+    async def _enqueue(self, ev: Event) -> None:
+        """Put an event on the queue, dropping if full."""
+        try:
+            self._q.put_nowait(ev)
+        except asyncio.QueueFull:
+            log.warning("Event queue full (%d), dropping event", _EVENT_QUEUE_MAXSIZE)
 
     # ── Relay reader (async TCP) ───────────────────────────────────────────
 
@@ -377,8 +413,8 @@ class ACK05Reader:
                         if ev_protocol != 0 and ev_protocol != protocol_version:
                             continue
 
-                        ts = obj.get("ts", time.time())
-                        if time.time() - ts > _MAX_EVENT_AGE:
+                        ts = obj.get("ts", time.monotonic())
+                        if time.monotonic() - ts > _MAX_EVENT_AGE:
                             continue
 
                         ev_type = obj.get("type")
@@ -396,17 +432,17 @@ class ACK05Reader:
                                 last_pressed_time = 0.0
                             else:
                                 ev.duration = obj.get("duration", 0.0)
-                            await self._q.put(ev)
+                            await self._enqueue(ev)
 
                         elif ev_type == "dial":
                             ev = _validate_dial_event(obj)
                             if ev is not None:
-                                await self._q.put(ev)
+                                await self._enqueue(ev)
 
                         elif ev_type == "dial_press":
                             ev = _validate_dial_press_event(obj)
                             if ev is not None:
-                                await self._q.put(ev)
+                                await self._enqueue(ev)
 
             except (OSError, asyncio.TimeoutError, json.JSONDecodeError):
                 pass

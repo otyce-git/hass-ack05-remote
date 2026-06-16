@@ -272,7 +272,9 @@ class ACK05Monitor:
             return
 
         step = 0.02
-        steps = int(round(self._dial_accumulator / step))
+        # Use truncation toward zero to avoid banker's rounding losing half-steps
+        raw_steps = self._dial_accumulator / step
+        steps = int(raw_steps) if raw_steps >= 0 else int(raw_steps - 0.999999)
         try:
             if steps > 0:
                 for _ in range(steps):
@@ -310,8 +312,11 @@ class ACK05Monitor:
             action = key_config.get("action")
             if action:
                 if key_config.get("require_device_on", False):
+                    if not self._ha_client:
+                        log.warning("HA client not available, cannot check device state for require_device_on")
+                        return
                     try:
-                        state = await self._ha_client.get_state(current_device["entity_id"]) if self._ha_client else {}
+                        state = await self._ha_client.get_state(current_device["entity_id"])
                         if state.get("state") == "off":
                             log.info("Device is off, skipping action: %s", action)
                             print(f"[{_ts(event.timestamp)}]  KEY {event.index:<3}  pressed  "
@@ -434,25 +439,6 @@ class ACK05Monitor:
             log.warning("Unknown action: %s", action)
 
     # ── State machine ──────────────────────────────────────────────────────
-
-    async def _init_ha_client(self) -> None:
-        """Lazy-init HA client on first use."""
-        if self._ha_client is not None:
-            return
-
-        ha_host = os.getenv("HA_HOST")
-        ha_port = os.getenv("HA_PORT", "8123")
-        ha_token = os.getenv("HA_TOKEN")
-        ha_ssl = os.getenv("HA_SSL", "false").lower() in ("true", "1", "yes")
-
-        if not ha_host or not ha_token:
-            log.warning("HA_HOST and HA_TOKEN not set. Home Assistant disabled.")
-            return
-
-        self._ha_client = HomeAssistantClient(
-            host=ha_host, port=int(ha_port), token=ha_token, use_ssl=ha_ssl,
-        )
-        log.info("Home Assistant client initialized: %s:%s (SSL=%s)", ha_host, ha_port, ha_ssl)
 
     async def run(self) -> None:
         """Main event loop with state machine."""

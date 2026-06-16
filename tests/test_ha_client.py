@@ -22,30 +22,30 @@ class TestCircuitBreaker(unittest.TestCase):
 
     def test_starts_closed(self) -> None:
         cb = CircuitBreaker(failure_threshold=3, cooldown=30.0)
-        self.assertFalse(cb.is_open)
+        self.assertFalse(cb.check_open())
 
     def test_opens_after_threshold(self) -> None:
         cb = CircuitBreaker(failure_threshold=2, cooldown=30.0)
         cb.record_failure()
-        self.assertFalse(cb.is_open)
+        self.assertFalse(cb.check_open())
         cb.record_failure()
-        self.assertTrue(cb.is_open)
+        self.assertTrue(cb.check_open())
 
     def test_resets_on_success(self) -> None:
         cb = CircuitBreaker(failure_threshold=2, cooldown=30.0)
         cb.record_failure()
         cb.record_success()
         cb.record_failure()
-        self.assertFalse(cb.is_open)
+        self.assertFalse(cb.check_open())
 
     def test_half_opens_after_cooldown(self) -> None:
         import time
         cb = CircuitBreaker(failure_threshold=2, cooldown=0.01)
         cb.record_failure()
         cb.record_failure()
-        self.assertTrue(cb.is_open)
+        self.assertTrue(cb.check_open())
         time.sleep(0.02)
-        self.assertFalse(cb.is_open)  # Half-open
+        self.assertFalse(cb.check_open())  # Half-open
 
 
 class TestHomeAssistantClient(unittest.IsolatedAsyncioTestCase):
