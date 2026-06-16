@@ -16,6 +16,8 @@ from unittest.mock import MagicMock, patch
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from requests.exceptions import HTTPError
+
 from ha_client import HomeAssistantClient, RateLimiter
 
 
@@ -107,10 +109,10 @@ class TestHomeAssistantClient(unittest.TestCase):
         mock_resp = MagicMock()
         mock_resp.status_code = 500
         mock_resp.text = "Internal Server Error"
-        mock_resp.raise_for_status.side_effect = Exception("500 Server Error")
+        mock_resp.raise_for_status.side_effect = HTTPError("500 Server Error")
 
         with patch.object(self.client._session, "request", return_value=mock_resp):
-            with self.assertRaises(Exception):
+            with self.assertRaises(HTTPError):
                 self.client._make_request("GET", "/states/test.entity")
 
     def test_volume_up_syncs_from_ha(self) -> None:

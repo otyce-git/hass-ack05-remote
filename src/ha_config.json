@@ -44,7 +44,8 @@
     {
       "entity_id": "media_player.kitchen",
       "name": "Kitchen",
-      "key": 3
+      "key": 3,
+      "_comment": "No per-device mappings — uses global key_mapping and dial_mapping as defaults."
     }
   ],
   "key_mapping": {

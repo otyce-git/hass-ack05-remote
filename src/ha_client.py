@@ -50,18 +50,28 @@ class RateLimiter:
             self._tokens = min(float(self._max_calls), self._tokens + elapsed * (self._max_calls / self._window))
             self._last_refill = now
 
-            if self._tokens < 1.0:
-                wait = (1.0 - self._tokens) * (self._window / self._max_calls)
-                time.sleep(wait)
-                self._tokens = 0.0
-            else:
+            if self._tokens >= 1.0:
                 self._tokens -= 1.0
+                return
+
+            wait = (1.0 - self._tokens) * (self._window / self._max_calls)
+
+        # Sleep outside the lock so other threads can refill tokens concurrently
+        time.sleep(wait)
+        with self._lock:
+            # Re-refill tokens after sleep — other threads may have refilled during our wait
+            now = time.monotonic()
+            elapsed = now - self._last_refill
+            self._tokens = min(float(self._max_calls), self._tokens + elapsed * (self._max_calls / self._window))
+            self._last_refill = now
+            self._tokens = max(0.0, self._tokens - 1.0)
 
 
 class HomeAssistantClient:
     """Client for Home Assistant REST API."""
 
-    def __init__(self, host: str, port: int, token: str, use_ssl: bool = False) -> None:
+    def __init__(self, host: str, port: int, token: str, use_ssl: bool = False,
+                 verify_ssl: bool | str = False) -> None:
         """Initialize Home Assistant client.
 
         Args:
@@ -69,12 +79,14 @@ class HomeAssistantClient:
             port: Home Assistant port (typically 8123)
             token: Long-lived access token
             use_ssl: If True, try HTTPS first, fall back to HTTP on connection failure.
-                     Certificate validation is disabled.
+            verify_ssl: TLS certificate verification. False to disable (default),
+                        True to use system CA bundle, or a path to a custom CA bundle.
         """
         self.host = host
         self.port = port
         self.token = token
         self.use_ssl = use_ssl
+        self.verify_ssl = verify_ssl
         self.timeout = 5.0  # seconds
         self._volume_cache: dict[str, float] = {}  # optimistic local volume tracking
         self._rate_limiter = RateLimiter()
@@ -87,7 +99,7 @@ class HomeAssistantClient:
             total=2,
             backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["GET", "POST"],
+            allowed_methods=["GET"],  # POST is not idempotent — retrying would duplicate actions
         )
         adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=2, pool_maxsize=4)
         self._session.mount("http://", adapter)
@@ -105,7 +117,7 @@ class HomeAssistantClient:
                     https_url + "/",
                     headers={"Authorization": f"Bearer {self.token}"},
                     timeout=3.0,
-                    verify=False,
+                    verify=self.verify_ssl,
                 ) as resp:
                     # Any response (even 401) means the server is reachable via HTTPS
                     log.info("HTTPS connection successful: %s", https_url)
@@ -156,7 +168,7 @@ class HomeAssistantClient:
                 headers=headers,
                 json=data,
                 timeout=self.timeout,
-                verify=False,  # Certificate validation disabled
+                verify=self.verify_ssl,
             )
             response.raise_for_status()
             result = response.json() if response.text else {}
@@ -314,9 +326,22 @@ class HomeAssistantClient:
     def toggle_mute(self, entity_id: str) -> None:
         """Toggle mute state.
 
+        Note: This is not atomic — rapid toggles may race with other HA clients.
+        A short debounce window coalesces rapid calls to mitigate TOCTOU issues.
+
         Args:
             entity_id: Target media player entity ID
         """
+        # Debounce: coalesce rapid toggle calls within a short window.
+        # Uses the rate limiter lock for thread-safe debounce state.
+        now = time.monotonic()
+        debounce_attr = f"_mute_debounce_{entity_id}"
+        with self._rate_limiter._lock:
+            last = getattr(self, debounce_attr, 0.0)
+            if now - last < 0.3:  # 300ms debounce window
+                return
+            setattr(self, debounce_attr, now)
+
         try:
             state = self.get_state(entity_id)
             is_muted = state.get("attributes", {}).get("is_volume_muted", False)

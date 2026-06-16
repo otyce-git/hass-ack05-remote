@@ -127,6 +127,12 @@ class ACK05Monitor:
             self._key_mapping = config.get("key_mapping", {})
             self._dial_mapping = config.get("dial_mapping", {})
 
+            # Validate required fields on each device
+            for i, device in enumerate(self._media_players):
+                if "entity_id" not in device or "name" not in device:
+                    log.error("Device %d missing required field (entity_id or name): %s", i, device)
+                    return False
+
             log.info(f"Loaded {len(self._media_players)} media player(s) from config")
             return True
 
@@ -308,7 +314,9 @@ class ACK05Monitor:
         except Exception as e:
             log.warning(f"Could not check device state: {e}")
 
-        # Get current app index for this device
+        # Get current app index for this device.
+        # Start at -1 so the first cycle selects apps[0] (the first configured app).
+        # Subsequent cycles advance normally through the list.
         current_index = self._current_app_index.get(entity_id, -1)
 
         # Cycle to next app
@@ -355,7 +363,12 @@ class ACK05Monitor:
     # ── Dial debouncing ────────────────────────────────────────────────────
 
     def _flush_dial_accumulator(self) -> None:
-        """Flush accumulated dial delta as a single volume_set call."""
+        """Flush accumulated dial delta using discrete volume_up/volume_down calls.
+
+        Note: volume_up/volume_down internally sync from HA (read-modify-write),
+        so rapid concurrent volume changes from other clients may still race.
+        Each step is 2% (0.02), matching the default step in ha_client.py.
+        """
         if abs(self._dial_accumulator) < 1e-9 or not self._ha_client:
             self._dial_accumulator = 0.0
             return
@@ -365,12 +378,18 @@ class ACK05Monitor:
             self._dial_accumulator = 0.0
             return
 
+        # Convert accumulated delta to discrete volume_up/volume_down calls
+        # Each step is 2% (0.02), matching the default step in ha_client.py
+        step = 0.02
+        steps = int(round(self._dial_accumulator / step))
         try:
-            state = self._ha_client.get_state(entity_id)
-            current_volume = state.get("attributes", {}).get("volume_level", 0.5)
-            new_volume = round(max(0.0, min(1.0, current_volume + self._dial_accumulator)), 3)
-            self._ha_client.call_service("media_player.volume_set", entity_id, volume_level=new_volume)
-            log.info(f"Dial flush: {entity_id} volume {current_volume:.0%} → {new_volume:.0%} (Δ{self._dial_accumulator:+.3f})")
+            if steps > 0:
+                for _ in range(steps):
+                    self._ha_client.volume_up(entity_id, step=step)
+            elif steps < 0:
+                for _ in range(-steps):
+                    self._ha_client.volume_down(entity_id, step=step)
+            log.info(f"Dial flush: {entity_id} applied {steps:+d} step(s) (Δ{self._dial_accumulator:+.3f})")
         except Exception as e:
             log.error(f"Failed to flush dial accumulator: {e}")
 
@@ -413,6 +432,7 @@ class ACK05Monitor:
                             return
                     except Exception as e:
                         log.warning(f"Could not check device state: {e}")
+                        return  # Fail closed — skip action when state is unknown
 
                 print(
                     f"[{_ts(event.timestamp)}]  KEY {event.index:<3}  pressed  "
@@ -594,6 +614,7 @@ class ACK05Monitor:
                     "USB/IP if running in a container)? Retrying in %.0fs…",
                     RETRY_DELAY,
                 )
+                reader.stop()  # Clean up threads from the failed start()
                 time.sleep(RETRY_DELAY)
                 continue
 

@@ -28,6 +28,7 @@ Events are placed on a thread-safe queue.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import socket
@@ -36,8 +37,11 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional
 
+log = logging.getLogger("hid_reader")
+
 XPPEN_VID = 0x28BD
 ACK05_PID = 0x0202
+PROTOCOL_VERSION = 1  # Must match host_relay.py
 
 _REPORT_BUTTON = 0x06
 _REPORT_DIAL   = 0x08
@@ -49,6 +53,8 @@ _READ_SIZE = 64
 _RELAY_ADDR: Optional[str] = os.getenv("ACK05_RELAY_HOST")  # e.g. "host.docker.internal:6789"
 _RELAY_SECRET: str = os.getenv("ACK05_RELAY_SECRET", "")
 _MAX_EVENT_AGE = 2.0  # seconds; discard relay events older than this (e.g. buffered during downtime)
+_MAX_HANDSHAKE_BYTES = 4096  # max bytes for relay handshake/auth lines
+_MAX_LEFTOVER_BYTES = 65536  # max bytes for unprocessed relay data buffer
 
 # Input validation bounds
 _MIN_KEY_INDEX = 1
@@ -93,7 +99,9 @@ def _decode_hid_report(data: List[int]) -> Optional[Event]:
 
     if report_id == _REPORT_BUTTON and len(data) >= 2:
         button = data[1]
-        action = "released" if button == 0 else "pressed"
+        if button == 0:
+            return None  # Release indicator, not a valid press event
+        action = "pressed"
         return KeyEvent(index=button, action=action, timestamp=ts)
 
     if report_id == _REPORT_DIAL and len(data) >= 2:
@@ -105,7 +113,8 @@ def _decode_hid_report(data: List[int]) -> Optional[Event]:
     return None
 
 
-def _hid_reader_thread(path, out_q: "queue.Queue[Event]", stop: threading.Event) -> None:
+def _hid_reader_thread(path, out_q: "queue.Queue[Event]", stop: threading.Event,
+                       generation: int = 0) -> None:
     import hid  # only imported in direct mode
     try:
         dev = hid.Device(path=path.encode() if isinstance(path, str) else path)
@@ -127,20 +136,9 @@ def _hid_reader_thread(path, out_q: "queue.Queue[Event]", stop: threading.Event)
             if isinstance(ev, KeyEvent):
                 if ev.action == "pressed":
                     pressed_keys[ev.index] = ev.timestamp
-                elif ev.index == 0:
-                    # Release event: the HID report doesn't specify which key was released.
-                    # Release the most recently pressed key (LIFO).
-                    if pressed_keys:
-                        # Find the most recently pressed key
-                        last_key = max(pressed_keys, key=lambda k: pressed_keys[k])
-                        press_time = pressed_keys.pop(last_key)
-                        duration = ev.timestamp - press_time
-                        ev = KeyEvent(index=last_key, action="released",
-                                      timestamp=ev.timestamp, duration=duration)
-                    else:
-                        # No prior press recorded; discard orphaned release
-                        continue
-            out_q.put(ev)
+            # Only enqueue if this is the current generation (stale threads skip)
+            if getattr(out_q, '_reader_gen', generation) == generation:
+                out_q.put(ev)
 
     try:
         dev.close()
@@ -162,6 +160,8 @@ def _validate_key_event(obj: dict) -> Optional[KeyEvent]:
     # Type validation
     if not isinstance(index, int) or not isinstance(action, str):
         return None
+    if not isinstance(ts, (int, float)):
+        return None
 
     # Range validation
     if index < _MIN_KEY_INDEX or index > _MAX_KEY_INDEX:
@@ -181,6 +181,8 @@ def _validate_dial_event(obj: dict) -> Optional[DialEvent]:
 
     if not isinstance(delta, (int, float)):
         return None
+    if not isinstance(ts, (int, float)):
+        return None
 
     delta = int(delta)
     if abs(delta) > _MAX_DIAL_DELTA:
@@ -196,6 +198,8 @@ def _validate_dial_press_event(obj: dict) -> Optional[DialPressEvent]:
 
     if not isinstance(action, str):
         return None
+    if not isinstance(ts, (int, float)):
+        return None
 
     if action not in ("pressed", "released"):
         return None
@@ -205,11 +209,14 @@ def _validate_dial_press_event(obj: dict) -> Optional[DialPressEvent]:
 
 def _relay_reader_thread(host: str, port: int,
                          out_q: "queue.Queue[Event]",
-                         stop: threading.Event) -> None:
-    last_pressed: int = 0
-    last_pressed_time: float = 0.0
+                         stop: threading.Event,
+                         generation: int = 0) -> None:
 
     while not stop.is_set():
+        # Reset press tracking on each connection attempt to avoid stale
+        # cross-reconnection durations triggering false long-press detection.
+        last_pressed: int = 0
+        last_pressed_time: float = 0.0
         sock = None
         try:
             sock = socket.create_connection((host, port), timeout=5.0)
@@ -222,18 +229,27 @@ def _relay_reader_thread(host: str, port: int,
             # Read the protocol handshake line from relay
             sock.settimeout(5.0)
             handshake_data = b""
-            while b"\n" not in handshake_data:
+            while b"\n" not in handshake_data and len(handshake_data) <= _MAX_HANDSHAKE_BYTES:
                 chunk = sock.recv(1024)
                 if not chunk:
                     break
                 handshake_data += chunk
+            if len(handshake_data) > _MAX_HANDSHAKE_BYTES:
+                sock.close()
+                sock = None
+                time.sleep(2.0)
+                continue
 
             try:
                 handshake = json.loads(handshake_data.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
-                handshake = {}
+                # Malformed handshake — reject the connection
+                sock.close()
+                sock = None
+                time.sleep(2.0)
+                continue
 
-            protocol_version = handshake.get("protocol", 0)
+            protocol_version = handshake.get("protocol", PROTOCOL_VERSION)
             auth_required = handshake.get("auth_required", False)
 
             if auth_required:
@@ -245,11 +261,16 @@ def _relay_reader_thread(host: str, port: int,
 
                 # Read auth response
                 auth_data = b""
-                while b"\n" not in auth_data:
+                while b"\n" not in auth_data and len(auth_data) <= _MAX_HANDSHAKE_BYTES:
                     chunk = sock.recv(1024)
                     if not chunk:
                         break
                     auth_data += chunk
+                if len(auth_data) > _MAX_HANDSHAKE_BYTES:
+                    sock.close()
+                    sock = None
+                    time.sleep(2.0)
+                    continue
 
                 try:
                     auth_resp = json.loads(auth_data.decode("utf-8"))
@@ -276,6 +297,10 @@ def _relay_reader_thread(host: str, port: int,
                 if not chunk:
                     break  # EOF — server closed connection
                 leftover += chunk
+                if len(leftover) > _MAX_LEFTOVER_BYTES:
+                    log.warning("Relay buffer overflow (%d bytes), resetting", len(leftover))
+                    leftover = b""
+                    continue
                 while b"\n" in leftover:
                     line_bytes, leftover = leftover.split(b"\n", 1)
                     try:
@@ -312,17 +337,21 @@ def _relay_reader_thread(host: str, port: int,
                         else:
                             ev.duration = obj.get("duration", 0.0)
 
-                        out_q.put(ev)
+                        # Only enqueue if this is the current generation (stale threads skip)
+                        if getattr(out_q, '_reader_gen', generation) == generation:
+                            out_q.put(ev)
 
                     elif ev_type == "dial":
                         ev = _validate_dial_event(obj)
                         if ev is not None:
-                            out_q.put(ev)
+                            if getattr(out_q, '_reader_gen', generation) == generation:
+                                out_q.put(ev)
 
                     elif ev_type == "dial_press":
                         ev = _validate_dial_press_event(obj)
                         if ev is not None:
-                            out_q.put(ev)
+                            if getattr(out_q, '_reader_gen', generation) == generation:
+                                out_q.put(ev)
 
         except Exception:
             pass
@@ -345,10 +374,14 @@ class ACK05Reader:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._use_relay = bool(_RELAY_ADDR)
+        self._generation: int = 0  # Incremented on each start(); old threads discard events
 
     def start(self) -> int:
         """Start reading; return number of sources opened (≥1 means active)."""
         self._stop.clear()
+        self._generation += 1
+        gen = self._generation
+        self._q._reader_gen = gen  # Tag queue so old threads can detect they're stale
 
         if self._use_relay:
             assert _RELAY_ADDR is not None
@@ -357,7 +390,7 @@ class ACK05Reader:
             port = int(parts[1]) if len(parts) == 2 else 6789
             t = threading.Thread(
                 target=_relay_reader_thread,
-                args=(host, port, self._q, self._stop),
+                args=(host, port, self._q, self._stop, gen),
                 daemon=True,
                 name="relay-reader",
             )
@@ -374,7 +407,7 @@ class ACK05Reader:
             path = info["path"]
             t = threading.Thread(
                 target=_hid_reader_thread,
-                args=(path, self._q, self._stop),
+                args=(path, self._q, self._stop, gen),
                 daemon=True,
                 name=f"hid-{path}",
             )

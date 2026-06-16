@@ -122,6 +122,7 @@ _WHEEL_CW  = (0x01, 0x57)  # LCtrl + Keypad+
 _WHEEL_CCW = (0x01, 0x56)  # LCtrl + Keypad-
 
 _event_queue: "queue.Queue[dict]" = queue.Queue(maxsize=1000)
+_EVENT_QUEUE_MAXSIZE = 1000
 _clients_lock = threading.Lock()
 _clients: list[socket.socket] = []
 
@@ -129,6 +130,15 @@ _clients: list[socket.socket] = []
 def _make_event(event_type: str, **kwargs) -> dict:
     """Create a protocol-versioned event dict."""
     return {"protocol": PROTOCOL_VERSION, "type": event_type, **kwargs}
+
+
+def _enqueue_event(event: dict) -> None:
+    """Put an event on the queue, dropping if full (non-blocking)."""
+    try:
+        _event_queue.put_nowait(event)
+    except queue.Full:
+        log.warning("Event queue full (%d), dropping event: %s",
+                     _EVENT_QUEUE_MAXSIZE, event.get("type"))
 
 
 def _decode_kbd_report(data: list[int], last_pressed: int) -> tuple[Optional[dict], Optional[dict], int]:
@@ -196,9 +206,8 @@ def _read_interface(path: bytes, stop: threading.Event) -> None:
             try:
                 data = dev.read(64, timeout=100)
             except Exception as exc:
-                log.error("Fatal read error in keyboard interface, stopping relay: %s", exc)
-                stop.set()
-                break
+                log.error("Fatal read error in keyboard interface: %s", exc)
+                break  # Let supervisor detect dead thread and respawn
             if not data or all(b == 0 for b in data):
                 continue
 
@@ -208,9 +217,9 @@ def _read_interface(path: bytes, stop: threading.Event) -> None:
                 press_ev, rel_ev, last_pressed = _decode_kbd_report(data, last_pressed)
                 # Emit release before press so consumers see correct ordering
                 if rel_ev:
-                    _event_queue.put(rel_ev)
+                    _enqueue_event(rel_ev)
                 if press_ev:
-                    _event_queue.put(press_ev)
+                    _enqueue_event(press_ev)
 
             else:
                 log.debug("Unhandled report 0x%02x: %s",
@@ -266,9 +275,8 @@ def _read_vendor_interface(path: bytes, stop: threading.Event) -> None:
             try:
                 data = dev.read(64, timeout=100)
             except Exception as exc:
-                log.error("Fatal read error in vendor interface, stopping relay: %s", exc)
-                stop.set()
-                break
+                log.error("Fatal read error in vendor interface: %s", exc)
+                break  # Let supervisor detect dead thread and respawn
             if not data or all(b == 0 for b in data):
                 continue
             if len(data) < 8:
@@ -287,27 +295,27 @@ def _read_vendor_interface(path: bytes, stop: threading.Event) -> None:
                     if changed & (1 << bit):
                         btn_idx = bit + 1
                         action  = "pressed" if (cur_buttons & (1 << bit)) else "released"
-                        _event_queue.put(_make_event("key", index=btn_idx,
-                                                     action=action, ts=ts))
+                        _enqueue_event(_make_event("key", index=btn_idx,
+                                                    action=action, ts=ts))
                         log.info("KEY %d %s", btn_idx, action)
                 prev_buttons = cur_buttons
 
                 # ── Dial rotation ─────────────────────────────────────────────
                 delta_raw = data[7]
                 if delta_raw == 0x01:
-                    _event_queue.put(_make_event("dial", delta=1, ts=ts))
+                    _enqueue_event(_make_event("dial", delta=1, ts=ts))
                     log.info("DIAL clockwise Δ+1")
                 elif delta_raw != 0x00:
-                    _event_queue.put(_make_event("dial", delta=-1, ts=ts))
+                    _enqueue_event(_make_event("dial", delta=-1, ts=ts))
                     log.info("DIAL counter-clockwise Δ-1")
 
                 # ── Dial center press ─────────────────────────────────────────
                 dial_pressed_now = bool(data[3] & 0x04)
                 if dial_pressed_now and not prev_dial_pressed:
-                    _event_queue.put(_make_event("dial_press", action="pressed", ts=ts))
+                    _enqueue_event(_make_event("dial_press", action="pressed", ts=ts))
                     log.info("DIAL press")
                 elif not dial_pressed_now and prev_dial_pressed:
-                    _event_queue.put(_make_event("dial_press", action="released", ts=ts))
+                    _enqueue_event(_make_event("dial_press", action="released", ts=ts))
                     log.info("DIAL release")
                 prev_dial_pressed = dial_pressed_now
 
@@ -401,10 +409,13 @@ def _hid_reader_loop(stop: threading.Event) -> None:
             t.start()
             threads.append(t)
 
-        # Wait until device disappears or stop requested
+        # Wait until device disappears, a reader thread dies, or stop requested
         while not stop.is_set():
             if not hid.enumerate(VID, PID):
                 log.warning("Device disconnected.")
+                break
+            if not all(t.is_alive() for t in threads):
+                log.warning("Reader thread died — respawning interfaces.")
                 break
             time.sleep(DEVICE_POLL_INTERVAL)
 
@@ -471,6 +482,10 @@ def _authenticate_client(conn: socket.socket) -> bool:
     """
     secret = RELAY_SECRET
 
+    # Set a send timeout immediately to prevent a slow client from blocking
+    # the accept loop via a stalled handshake send.
+    conn.settimeout(5.0)
+
     # Send protocol handshake
     handshake = json.dumps({
         "protocol": PROTOCOL_VERSION,
@@ -485,16 +500,15 @@ def _authenticate_client(conn: socket.socket) -> bool:
         return True  # No auth required
 
     # Read secret from client (one line, timeout 5s, max 4096 bytes)
-    conn.settimeout(5.0)
     max_secret_bytes = 4096
     try:
         data = b""
-        while b"\n" not in data and len(data) < max_secret_bytes:
+        while b"\n" not in data and len(data) <= max_secret_bytes:
             chunk = conn.recv(1024)
             if not chunk:
                 break
             data += chunk
-        if len(data) >= max_secret_bytes:
+        if len(data) > max_secret_bytes:
             # Client sent too much data without newline — reject
             client_secret = ""
         else:
@@ -545,23 +559,9 @@ def _accept_loop(server_sock: socket.socket, stop: threading.Event) -> None:
         # which is caught and treated as a dead client.
         conn.settimeout(1.0)
 
-        # Drain stale events that accumulated while no client was connected.
-        # Only drain events older than 2 seconds to avoid losing recent ones.
-        cutoff = time.time() - 2.0
-        drained = 0
-        while True:
-            try:
-                ev = _event_queue.get_nowait()
-                if ev.get("ts", 0) < cutoff:
-                    drained += 1
-                else:
-                    # Put it back — it's recent enough to keep
-                    _event_queue.put(ev)
-                    break
-            except queue.Empty:
-                break
-        if drained:
-            log.info("Drained %d stale queued event(s) before new client.", drained)
+        # Stale-event filtering is handled client-side via _MAX_EVENT_AGE.
+        # We do NOT drain the queue here — doing so would reverse event ordering
+        # when re-queuing the first recent event.
 
         with _clients_lock:
             _clients.append(conn)
