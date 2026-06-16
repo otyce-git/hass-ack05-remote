@@ -3,17 +3,43 @@
     {
       "entity_id": "media_player.lsxii",
       "name": "LSX II",
-      "key": 1
+      "key": 1,
+      "key_mapping": {
+        "4": {"action": "play_pause", "description": "Play/Pause"},
+        "5": {"action": "next_track", "description": "Next Track"},
+        "6": {"action": "previous_track", "description": "Previous Track"},
+        "7": {"action": "reserved", "description": "Reserved"},
+        "8": {"action": "select_source", "short_source": "tv", "long_source": "optical", "description": "HDMI/Optical"},
+        "9": {"action": "select_source", "short_source": "analog", "long_source": "bluetooth", "description": "Aux/Bluetooth"},
+        "10": {"action": "select_source", "short_source": "usb", "long_source": "wifi", "description": "USB/WiFi"}
+      },
+      "dial_mapping": {
+        "clockwise": {"action": "volume_up", "description": "Volume Up"},
+        "counter-clockwise": {"action": "volume_down", "description": "Volume Down"},
+        "press": {"action": "toggle_mute", "description": "Mute/Unmute"}
+      }
     },
     {
       "entity_id": "media_player.tv",
+      "remote_entity_id": "remote.tv",
       "name": "TV",
       "key": 2,
-      "apps": [
-        "Plex",
-        "Netflix",
-        "Apple TV"
-      ]
+      "turn_on_if_off": true,
+      "apps": ["Plex", "Netflix", "Apple TV"],
+      "key_mapping": {
+        "4": {"action": "play_pause", "description": "Play/Pause"},
+        "5": {"action": "remote_command", "command": "KEY_VOLUMEUP", "description": "TV Vol+"},
+        "6": {"action": "remote_command", "command": "KEY_VOLUMEDOWN", "description": "TV Vol-"},
+        "7": {"action": "cycle_apps", "description": "Cycle apps (Plex, Netflix, Apple TV)", "require_device_on": true},
+        "8": {"action": "remote_command", "command": "KEY_UP", "description": "Navigate Up"},
+        "9": {"action": "remote_command", "command": "KEY_DOWN", "description": "Navigate Down"},
+        "10": {"action": "remote_command", "command": "KEY_ENTER", "description": "Select/Enter"}
+      },
+      "dial_mapping": {
+        "clockwise": {"action": "remote_command", "command": "KEY_RIGHT", "description": "Navigate Right"},
+        "counter-clockwise": {"action": "remote_command", "command": "KEY_LEFT", "description": "Navigate Left"},
+        "press": {"action": "remote_command", "command": "KEY_BACK", "description": "Back"}
+      }
     },
     {
       "entity_id": "media_player.kitchen",

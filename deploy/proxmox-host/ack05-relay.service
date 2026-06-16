@@ -5,7 +5,10 @@ Wants=network.target
 
 [Service]
 Type=simple
-User=root
+# Run as dedicated non-root user (requires udev rule for HID access)
+# See deploy/README.md for udev setup instructions
+User=ack05
+Group=ack05
 WorkingDirectory=/opt/xppen
 ExecStart=/opt/xppen/venv/bin/python3 /opt/xppen/src/host_relay.py
 Restart=always
@@ -17,6 +20,7 @@ SyslogIdentifier=ack05-relay
 # Environment variables (override in /etc/ack05-relay.env if needed)
 Environment=LOG_LEVEL=INFO
 Environment=ACK05_RELAY_PORT=6789
+Environment=ACK05_RELAY_BIND=127.0.0.1
 Environment=PYTHONUNBUFFERED=1
 
 # Security hardening
@@ -24,6 +28,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/xppen
+# Allow HID device access
+DeviceAllow=/dev/hidraw* rw
+DevicePolicy=closed
 
 [Install]
 WantedBy=multi-user.target

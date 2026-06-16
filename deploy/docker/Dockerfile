@@ -10,6 +10,9 @@ RUN apt-get update \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Create non-root user for running the monitor
+RUN useradd --create-home --shell /bin/bash ack05
+
 WORKDIR /app
 
 COPY requirements.txt .
@@ -18,5 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
-ENTRYPOINT ["bash", "/app/scripts/start.sh"]
+# Run as non-root user
+USER ack05
 
+ENTRYPOINT ["bash", "/app/scripts/start.sh"]

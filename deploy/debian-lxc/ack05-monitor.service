@@ -5,7 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+# Run as non-root user (only needs network access, not HID)
+User=ack05
+Group=ack05
 WorkingDirectory=/opt/xppen
 ExecStart=/opt/xppen/venv/bin/python3 /opt/xppen/src/monitor.py
 Restart=always
@@ -17,6 +19,12 @@ SyslogIdentifier=ack05-monitor
 # Environment file (copy .env.example to /etc/ack05-monitor.env and edit)
 EnvironmentFile=/etc/ack05-monitor.env
 Environment=PYTHONUNBUFFERED=1
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/xppen
 
 [Install]
 WantedBy=multi-user.target

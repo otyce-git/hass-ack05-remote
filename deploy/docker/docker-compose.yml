@@ -5,22 +5,28 @@ services:
     container_name: ack05-monitor
     restart: unless-stopped
 
-    # --privileged  → full /dev access once the device is attached via USB/IP
-    # pid: host     → required for nsenter to enter Docker Desktop's VM mount namespace
-    privileged: true
-    pid: host
+    # Security: use specific device instead of --privileged
+    # The USB/IP-attached hidraw device appears at /dev/hidraw*
+    # Adjust the device path to match your system (check with: ls /dev/hidraw*)
+    devices:
+      - /dev/hidraw0:/dev/hidraw0
+      - /dev/hidraw1:/dev/hidraw1
+      - /dev/hidraw2:/dev/hidraw2
 
-    # Expose /dev so the USB/IP-attached hidraw nodes are accessible
+    # Expose /dev for USB/IP-attached hidraw nodes (read-only where possible)
     volumes:
-      - /dev:/dev
+      - /dev:/dev:ro
 
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # Connect to the macOS host relay (reads HID and forwards events over TCP)
       - ACK05_RELAY_HOST=${ACK05_RELAY_HOST:-host.docker.internal}:${ACK05_RELAY_PORT:-6789}
+      # Shared secret for relay authentication (must match relay's ACK05_RELAY_SECRET)
+      - ACK05_RELAY_SECRET=${ACK05_RELAY_SECRET:-}
       # Home Assistant connection (optional if HA_HOST not set, control disabled)
       - HA_HOST=${HA_HOST:-}
       - HA_PORT=${HA_PORT:-8123}
+      - HA_SSL=${HA_SSL:-false}
       - HA_TOKEN=${HA_TOKEN:-}
 
     extra_hosts:

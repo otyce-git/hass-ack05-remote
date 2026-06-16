@@ -4,43 +4,129 @@ Home Assistant REST API client for controlling media players.
 Provides a simple wrapper around the Home Assistant REST API with
 long-lived access token authentication and error handling.
 
+Supports both HTTP and HTTPS (with certificate validation disabled).
+Falls back to HTTP if HTTPS connection fails.
+
 Example:
     ha = HomeAssistantClient(host="192.168.1.100", port=8123, token="...")
     ha.play_pause("media_player.bedroom")
     ha.set_volume_level("media_player.bedroom", 0.5)
 """
 
+from __future__ import annotations
+
 import logging
+import threading
+import time
 from typing import Any
 
 import requests
-from requests.exceptions import ConnectionError, Timeout
+from requests.adapters import HTTPAdapter
+from requests.exceptions import ConnectionError, SSLError, Timeout
+from urllib3.util.retry import Retry
 
 log = logging.getLogger("ha_client")
+
+# Rate limiting: max calls per second to Home Assistant API
+_MAX_CALLS_PER_SECOND = 10
+_CALL_WINDOW = 1.0  # seconds
+
+
+class RateLimiter:
+    """Simple token-bucket rate limiter for HA API calls."""
+
+    def __init__(self, max_calls: int = _MAX_CALLS_PER_SECOND, window: float = _CALL_WINDOW) -> None:
+        self._max_calls = max_calls
+        self._window = window
+        self._tokens = float(max_calls)
+        self._last_refill = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """Block until a token is available."""
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._last_refill
+            self._tokens = min(float(self._max_calls), self._tokens + elapsed * (self._max_calls / self._window))
+            self._last_refill = now
+
+            if self._tokens < 1.0:
+                wait = (1.0 - self._tokens) * (self._window / self._max_calls)
+                time.sleep(wait)
+                self._tokens = 0.0
+            else:
+                self._tokens -= 1.0
 
 
 class HomeAssistantClient:
     """Client for Home Assistant REST API."""
 
-    def __init__(self, host: str, port: int, token: str) -> None:
+    def __init__(self, host: str, port: int, token: str, use_ssl: bool = False) -> None:
         """Initialize Home Assistant client.
 
         Args:
             host: Home Assistant hostname or IP address
             port: Home Assistant port (typically 8123)
             token: Long-lived access token
+            use_ssl: If True, try HTTPS first, fall back to HTTP on connection failure.
+                     Certificate validation is disabled.
         """
         self.host = host
         self.port = port
         self.token = token
-        self.base_url = f"http://{host}:{port}/api"
+        self.use_ssl = use_ssl
         self.timeout = 5.0  # seconds
         self._volume_cache: dict[str, float] = {}  # optimistic local volume tracking
+        self._rate_limiter = RateLimiter()
+
+        # Use a Session for connection pooling
+        self._session = requests.Session()
+
+        # Configure retry with backoff for transient failures
+        retry_strategy = Retry(
+            total=2,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET", "POST"],
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=2, pool_maxsize=4)
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
+
+        # Determine the working base URL
+        self.base_url = self._resolve_base_url()
+
+    def _resolve_base_url(self) -> str:
+        """Determine the working base URL, trying HTTPS first if enabled, falling back to HTTP."""
+        if self.use_ssl:
+            https_url = f"https://{self.host}:{self.port}/api"
+            try:
+                with requests.get(
+                    https_url + "/",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    timeout=3.0,
+                    verify=False,
+                ) as resp:
+                    # Any response (even 401) means the server is reachable via HTTPS
+                    log.info("HTTPS connection successful: %s", https_url)
+                    return https_url
+            except (ConnectionError, SSLError, Timeout) as e:
+                log.warning("HTTPS connection failed (%s), falling back to HTTP", e)
+            except requests.exceptions.RequestException as e:
+                log.warning("HTTPS connection failed (%s), falling back to HTTP", e)
+
+        http_url = f"http://{self.host}:{self.port}/api"
+        log.info("Using HTTP: %s", http_url)
+        return http_url
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self._session.close()
 
     def _make_request(
         self, method: str, endpoint: str, data: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Make a request to Home Assistant API.
+        """Make a rate-limited request to Home Assistant API.
 
         Args:
             method: HTTP method (GET, POST, etc.)
@@ -55,6 +141,8 @@ class HomeAssistantClient:
             Timeout: If request times out
             Exception: If API returns error response
         """
+        self._rate_limiter.acquire()
+
         url = f"{self.base_url}{endpoint}"
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -62,15 +150,17 @@ class HomeAssistantClient:
         }
 
         try:
-            response = requests.request(
+            response = self._session.request(
                 method=method,
                 url=url,
                 headers=headers,
                 json=data,
                 timeout=self.timeout,
+                verify=False,  # Certificate validation disabled
             )
             response.raise_for_status()
-            return response.json() if response.text else {}
+            result = response.json() if response.text else {}
+            return result
 
         except ConnectionError as e:
             log.error(f"Connection error: {e}")
@@ -81,7 +171,11 @@ class HomeAssistantClient:
             raise
 
         except requests.exceptions.HTTPError as e:
-            log.error(f"API error: {response.status_code} - {response.text}")
+            try:
+                text = response.text
+            except Exception:
+                text = "<unreadable>"
+            log.error(f"API error: {response.status_code} - {text}")
             raise
 
     def get_state(self, entity_id: str) -> dict[str, Any]:
@@ -167,6 +261,20 @@ class HomeAssistantClient:
         except Exception as e:
             log.error(f"Failed to mute/unmute {entity_id}: {e}")
 
+    def _sync_volume(self, entity_id: str) -> float:
+        """Fetch current volume from HA and update cache.
+
+        Returns:
+            Current volume level (0.0-1.0), defaults to 0.5 on error.
+        """
+        try:
+            state = self.get_state(entity_id)
+            current_volume = state.get("attributes", {}).get("volume_level", 0.5)
+            self._volume_cache[entity_id] = current_volume
+            return current_volume
+        except Exception:
+            return self._volume_cache.get(entity_id, 0.5)
+
     def volume_up(self, entity_id: str, step: float = 0.02) -> None:
         """Increase volume by step (default 2%).
 
@@ -175,11 +283,8 @@ class HomeAssistantClient:
             step: Volume increment (0.0-1.0, default 0.02 = 2%)
         """
         try:
-            if entity_id in self._volume_cache:
-                current_volume = self._volume_cache[entity_id]
-            else:
-                state = self.get_state(entity_id)
-                current_volume = state.get("attributes", {}).get("volume_level", 0.5)
+            # Always sync from HA to avoid cache drift
+            current_volume = self._sync_volume(entity_id)
             new_volume = round(min(1.0, current_volume + step), 3)
             self.call_service("media_player.volume_set", entity_id, volume_level=new_volume)
             self._volume_cache[entity_id] = new_volume
@@ -196,11 +301,8 @@ class HomeAssistantClient:
             step: Volume decrement (0.0-1.0, default 0.02 = 2%)
         """
         try:
-            if entity_id in self._volume_cache:
-                current_volume = self._volume_cache[entity_id]
-            else:
-                state = self.get_state(entity_id)
-                current_volume = state.get("attributes", {}).get("volume_level", 0.5)
+            # Always sync from HA to avoid cache drift
+            current_volume = self._sync_volume(entity_id)
             new_volume = round(max(0.0, current_volume - step), 3)
             self.call_service("media_player.volume_set", entity_id, volume_level=new_volume)
             self._volume_cache[entity_id] = new_volume
@@ -236,13 +338,13 @@ class HomeAssistantClient:
                 available_sources = state.get("attributes", {}).get("source_list", [])
                 current_source = state.get("attributes", {}).get("source", "unknown")
                 log.debug(f"Entity state: {entity_id} current_source={current_source}, available={available_sources}")
-                
+
                 # Check if source exists
                 if available_sources and source not in available_sources:
                     log.error(f"Source '{source}' not available for {entity_id}. Available: {available_sources}")
             except Exception as e:
                 log.debug(f"Could not get entity state: {e}")
-            
+
             # Attempt service call
             self.call_service("media_player.select_source", entity_id, source=source)
             log.info(f"Selected source on {entity_id}: {source}")

@@ -3,6 +3,9 @@
 name="ack05-monitor"
 description="ACK05 Monitor - dispatches HID events to Home Assistant"
 
+# Run as non-root user
+command_user="ack05:ack05"
+
 # Paths
 command="/opt/xppen/venv/bin/python3"
 command_args="/opt/xppen/src/monitor.py"
@@ -23,7 +26,7 @@ depend() {
 start_pre() {
     if [ -f /etc/ack05-monitor.env ]; then
         . /etc/ack05-monitor.env
-        export HA_HOST HA_PORT HA_TOKEN ACK05_RELAY_HOST ACK05_RELAY_PORT LOG_LEVEL
+        export HA_HOST HA_PORT HA_SSL HA_TOKEN ACK05_RELAY_HOST ACK05_RELAY_PORT ACK05_RELAY_SECRET LOG_LEVEL
     else
         eerror "Environment file /etc/ack05-monitor.env not found"
         return 1

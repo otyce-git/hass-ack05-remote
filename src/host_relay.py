@@ -1,25 +1,33 @@
 """
-ACK05 host relay — runs on the macOS host, not in Docker.
+ACK05 host relay — runs on the USB host (macOS or Proxmox), not in Docker.
 
 Reads HID reports from the XP-Pen ACK05 (VID 0x28BD / PID 0x0202) and
 forwards decoded events as JSON lines over a TCP socket so Docker containers
 can receive them without needing direct USB/hidraw access.
 
 Usage:
-    python3 src/host_relay.py          # listens on 0.0.0.0:6789 by default
+    python3 src/host_relay.py          # listens on 127.0.0.1:6789 by default
     ACK05_RELAY_PORT=6789 python3 src/host_relay.py
+    ACK05_RELAY_BIND=0.0.0.0 python3 src/host_relay.py  # allow remote clients
+
+Security:
+    Set ACK05_RELAY_SECRET to require clients to authenticate with a shared
+    secret. The relay sends a protocol version line on connect, then expects
+    the client to send the secret. Without a secret, any client on the network
+    can connect and receive/inject events.
 
 Clients (the container's hid_reader.py) connect and receive one JSON line
 per event:
-    {"type": "key",        "index": 1, "action": "pressed",  "ts": 1234567890.123}
-    {"type": "key",        "index": 1, "action": "released", "ts": 1234567890.456}
-    {"type": "dial",       "delta": 1,                        "ts": 1234567890.789}
-    {"type": "dial_press", "action": "pressed",               "ts": 1234567890.100}
-    {"type": "dial_press", "action": "released",              "ts": 1234567890.200}
+    {"protocol":1,"type":"key","index":1,"action":"pressed","ts":1234567890.123}
+    {"protocol":1,"type":"key","index":1,"action":"released","ts":1234567890.456}
+    {"protocol":1,"type":"dial","delta":1,"ts":1234567890.789}
+    {"protocol":1,"type":"dial_press","action":"pressed","ts":1234567890.100}
+    {"protocol":1,"type":"dial_press","action":"released","ts":1234567890.200}
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -43,7 +51,13 @@ log = logging.getLogger("host_relay")
 VID = 0x28BD
 PID = 0x0202
 RELAY_PORT = int(os.getenv("ACK05_RELAY_PORT", "6789"))
+RELAY_BIND = os.getenv("ACK05_RELAY_BIND", "127.0.0.1")
+RELAY_SECRET = os.getenv("ACK05_RELAY_SECRET", "")  # empty = no auth
 RECONNECT_DELAY = 3.0
+DEVICE_POLL_INTERVAL = 5.0  # seconds between hid.enumerate() calls to check connectivity
+
+# Protocol version — increment when event format changes
+PROTOCOL_VERSION = 1
 
 # Platform detection: macOS uses IOKit (vendor-only), Linux uses hidraw (vendor + keyboard fallback)
 _IS_LINUX = sys.platform == "linux"
@@ -112,6 +126,11 @@ _clients_lock = threading.Lock()
 _clients: list[socket.socket] = []
 
 
+def _make_event(event_type: str, **kwargs) -> dict:
+    """Create a protocol-versioned event dict."""
+    return {"protocol": PROTOCOL_VERSION, "type": event_type, **kwargs}
+
+
 def _decode_kbd_report(data: list[int], last_pressed: int) -> tuple[Optional[dict], Optional[dict], int]:
     """
     Decode a report 0x06 keyboard report into up to two events.
@@ -125,16 +144,16 @@ def _decode_kbd_report(data: list[int], last_pressed: int) -> tuple[Optional[dic
     if modifier == 0 and keycode == 0:
         # All-zero = release
         if last_pressed:
-            return None, {"type": "key", "index": last_pressed, "action": "released", "ts": ts}, 0
+            return None, _make_event("key", index=last_pressed, action="released", ts=ts), 0
         return None, None, 0
 
     combo = (modifier, keycode)
 
     if combo == _WHEEL_CW:
-        return {"type": "dial", "delta": 1, "ts": ts}, None, last_pressed
+        return _make_event("dial", delta=1, ts=ts), None, last_pressed
 
     if combo == _WHEEL_CCW:
-        return {"type": "dial", "delta": -1, "ts": ts}, None, last_pressed
+        return _make_event("dial", delta=-1, ts=ts), None, last_pressed
 
     btn = _BUTTON_MAP.get(combo)
     if btn is None:
@@ -148,8 +167,8 @@ def _decode_kbd_report(data: list[int], last_pressed: int) -> tuple[Optional[dic
     # Different button pressed — release previous, press new
     release = None
     if last_pressed:
-        release = {"type": "key", "index": last_pressed, "action": "released", "ts": ts}
-    press = {"type": "key", "index": btn, "action": "pressed", "ts": ts}
+        release = _make_event("key", index=last_pressed, action="released", ts=ts)
+    press = _make_event("key", index=btn, action="pressed", ts=ts)
     return press, release, btn
 
 
@@ -268,27 +287,27 @@ def _read_vendor_interface(path: bytes, stop: threading.Event) -> None:
                     if changed & (1 << bit):
                         btn_idx = bit + 1
                         action  = "pressed" if (cur_buttons & (1 << bit)) else "released"
-                        _event_queue.put({"type": "key", "index": btn_idx,
-                                          "action": action, "ts": ts})
+                        _event_queue.put(_make_event("key", index=btn_idx,
+                                                     action=action, ts=ts))
                         log.info("KEY %d %s", btn_idx, action)
                 prev_buttons = cur_buttons
 
                 # ── Dial rotation ─────────────────────────────────────────────
                 delta_raw = data[7]
                 if delta_raw == 0x01:
-                    _event_queue.put({"type": "dial", "delta":  1, "ts": ts})
+                    _event_queue.put(_make_event("dial", delta=1, ts=ts))
                     log.info("DIAL clockwise Δ+1")
                 elif delta_raw != 0x00:
-                    _event_queue.put({"type": "dial", "delta": -1, "ts": ts})
+                    _event_queue.put(_make_event("dial", delta=-1, ts=ts))
                     log.info("DIAL counter-clockwise Δ-1")
 
                 # ── Dial center press ─────────────────────────────────────────
                 dial_pressed_now = bool(data[3] & 0x04)
                 if dial_pressed_now and not prev_dial_pressed:
-                    _event_queue.put({"type": "dial_press", "action": "pressed",  "ts": ts})
+                    _event_queue.put(_make_event("dial_press", action="pressed", ts=ts))
                     log.info("DIAL press")
                 elif not dial_pressed_now and prev_dial_pressed:
-                    _event_queue.put({"type": "dial_press", "action": "released", "ts": ts})
+                    _event_queue.put(_make_event("dial_press", action="released", ts=ts))
                     log.info("DIAL release")
                 prev_dial_pressed = dial_pressed_now
 
@@ -387,7 +406,7 @@ def _hid_reader_loop(stop: threading.Event) -> None:
             if not hid.enumerate(VID, PID):
                 log.warning("Device disconnected.")
                 break
-            time.sleep(1.0)
+            time.sleep(DEVICE_POLL_INTERVAL)
 
         iface_stop.set()
         for t in threads:
@@ -440,6 +459,63 @@ def _broadcast_loop(stop: threading.Event) -> None:
             log.info("%d client(s) removed (disconnected).", len(dead))
 
 
+def _authenticate_client(conn: socket.socket) -> bool:
+    """Authenticate a client using shared secret.
+
+    Protocol:
+      1. Relay sends: {"protocol": N, "auth_required": true/false}\n
+      2. If auth_required, client sends: secret\n
+      3. Relay responds: {"auth": "ok"}\n or {"auth": "denied"}\n and closes
+
+    Returns True if client is authenticated (or auth not required).
+    """
+    secret = RELAY_SECRET
+
+    # Send protocol handshake
+    handshake = json.dumps({
+        "protocol": PROTOCOL_VERSION,
+        "auth_required": bool(secret),
+    }) + "\n"
+    try:
+        conn.sendall(handshake.encode())
+    except Exception:
+        return False
+
+    if not secret:
+        return True  # No auth required
+
+    # Read secret from client (one line, timeout 5s, max 4096 bytes)
+    conn.settimeout(5.0)
+    max_secret_bytes = 4096
+    try:
+        data = b""
+        while b"\n" not in data and len(data) < max_secret_bytes:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) >= max_secret_bytes:
+            # Client sent too much data without newline — reject
+            client_secret = ""
+        else:
+            client_secret = data.decode("utf-8").strip()
+    except Exception:
+        client_secret = ""
+
+    if hmac.compare_digest(client_secret, secret):
+        try:
+            conn.sendall(b'{"auth":"ok"}\n')
+        except Exception:
+            return False
+        return True
+    else:
+        try:
+            conn.sendall(b'{"auth":"denied"}\n')
+        except Exception:
+            pass
+        return False
+
+
 def _accept_loop(server_sock: socket.socket, stop: threading.Event) -> None:
     """Accept incoming TCP connections from relay clients."""
     server_sock.settimeout(1.0)
@@ -450,23 +526,43 @@ def _accept_loop(server_sock: socket.socket, stop: threading.Event) -> None:
             continue
         except Exception:
             break
+
         log.info("Client connected from %s:%d", addr[0], addr[1])
+
+        # Authenticate client
+        if not _authenticate_client(conn):
+            log.warning("Client authentication failed from %s:%d", addr[0], addr[1])
+            try:
+                conn.close()
+            except Exception:
+                pass
+            continue
+
+        log.info("Client authenticated from %s:%d", addr[0], addr[1])
+
         # Enforce a send timeout so a stalled client cannot block the broadcast
         # loop indefinitely. A send that exceeds this will raise socket.timeout,
         # which is caught and treated as a dead client.
         conn.settimeout(1.0)
+
         # Drain stale events that accumulated while no client was connected.
-        # Without this, a restarted container receives a flood of buffered
-        # events (e.g. dial ticks from before the restart).
+        # Only drain events older than 2 seconds to avoid losing recent ones.
+        cutoff = time.time() - 2.0
         drained = 0
         while True:
             try:
-                _event_queue.get_nowait()
-                drained += 1
+                ev = _event_queue.get_nowait()
+                if ev.get("ts", 0) < cutoff:
+                    drained += 1
+                else:
+                    # Put it back — it's recent enough to keep
+                    _event_queue.put(ev)
+                    break
             except queue.Empty:
                 break
         if drained:
             log.info("Drained %d stale queued event(s) before new client.", drained)
+
         with _clients_lock:
             _clients.append(conn)
 
@@ -481,11 +577,17 @@ def main() -> None:
     signal.signal(signal.SIGINT, _sigint)
     signal.signal(signal.SIGTERM, _sigint)
 
+    if RELAY_SECRET:
+        log.info("Relay authentication enabled (shared secret configured)")
+    else:
+        log.warning("No ACK05_RELAY_SECRET set — relay has NO authentication. "
+                     "Anyone on the network can connect and receive/inject events.")
+
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server_sock.bind(("0.0.0.0", RELAY_PORT))
+    server_sock.bind((RELAY_BIND, RELAY_PORT))
     server_sock.listen(8)
-    log.info("Relay listening on port %d. Waiting for container clients…", RELAY_PORT)
+    log.info("Relay listening on %s:%d. Waiting for clients…", RELAY_BIND, RELAY_PORT)
 
     threads = [
         threading.Thread(target=_hid_reader_loop, args=(stop,), daemon=True, name="hid-reader"),

@@ -13,6 +13,35 @@ The system consists of two components:
 USB Device → Relay (TCP:6789) → Monitor → Home Assistant
 ```
 
+## Security
+
+### Relay Authentication
+
+The relay supports shared-secret authentication. Set `ACK05_RELAY_SECRET` on both the relay and monitor to enable it. Without a secret, anyone on the network can connect and receive/inject events.
+
+### Relay Bind Address
+
+By default, the relay binds to `127.0.0.1` (localhost only). Set `ACK05_RELAY_BIND=0.0.0.0` only if the monitor runs on a different machine. **Warning**: binding to `0.0.0.0` without a shared secret exposes the relay to the entire network.
+
+### Non-Root Operation
+
+All services now run as a dedicated `ack05` user instead of root. For the relay (which needs HID access), you must set up a udev rule:
+
+```bash
+# /etc/udev/rules.d/99-ack05.rules
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="28bd", ATTRS{idProduct}=="0202", GROUP="ack05", MODE="0660"
+```
+
+Then reload udev: `sudo udevadm control --reload-rules && sudo udevadm trigger`
+
+### HTTPS Support
+
+Set `HA_SSL=true` to use HTTPS for Home Assistant connections. Certificate validation is disabled (self-signed certs are accepted). If HTTPS fails, the client falls back to HTTP automatically.
+
+### Docker Security
+
+The Docker deployment no longer uses `--privileged`. Instead, specific devices are passed through. Adjust the device paths in `docker-compose.yml` to match your system.
+
 ## Platform Comparison
 
 | Platform | Use Case | Complexity | Init System | Recommended For |
@@ -48,6 +77,7 @@ Use **macOS** for local development and testing. Run both relay and monitor manu
 - ✅ Native Linux HID support
 - ✅ Systemd service management
 - ⚠️ Requires Proxmox VE 8.x
+- ⚠️ Requires udev rule for non-root HID access
 
 **Debian LXC:**
 - ✅ Standard Linux environment
@@ -93,16 +123,18 @@ All platforms use the same environment variables:
 |----------|----------|-------------|
 | `HA_HOST` | Yes | Home Assistant IP or hostname |
 | `HA_PORT` | No | Home Assistant port (default: 8123) |
+| `HA_SSL` | No | Use HTTPS (true/false, default: false). Falls back to HTTP on failure. |
 | `HA_TOKEN` | Yes | Long-lived access token |
 | `ACK05_RELAY_HOST` | Monitor only | Relay host IP (default: localhost) |
 | `ACK05_RELAY_PORT` | No | Relay port (default: 6789) |
+| `ACK05_RELAY_SECRET` | No | Shared secret for relay authentication |
+| `ACK05_RELAY_BIND` | Relay only | Bind address (default: 127.0.0.1) |
 | `LOG_LEVEL` | No | Logging level (default: INFO) |
 
 ## Troubleshooting
 
 See the troubleshooting section in your platform-specific README, or check:
 
-- [Architecture documentation](../docs/architecture.md) for system design
 - [Key layout documentation](../docs/key-layout.md) for button mappings
 - `scripts/diagnose_ha_sources.py` for Home Assistant connectivity issues
 
