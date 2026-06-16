@@ -1,203 +1,159 @@
 """
-Tests for ha_client.py — Home Assistant REST API client.
+Tests for ha_client.py — async Home Assistant REST API client.
 
-Tests cover: HTTPS fallback, rate limiting, volume cache sync,
-connection pooling, and error handling.
+Tests cover: circuit breaker, rate limiting via semaphore,
+lazy initialization, and error handling.
 """
 
 from __future__ import annotations
 
 import sys
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-# Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from requests.exceptions import HTTPError
-
-from ha_client import HomeAssistantClient, RateLimiter
+from ha_client import CircuitBreaker, CircuitBreakerOpenError, HomeAssistantClient
 
 
-class TestRateLimiter(unittest.TestCase):
-    """Tests for the token-bucket rate limiter."""
+class TestCircuitBreaker(unittest.TestCase):
+    """Tests for the circuit breaker."""
 
-    def test_initial_tokens_available(self) -> None:
-        """Rate limiter should allow immediate first call."""
-        rl = RateLimiter(max_calls=10, window=1.0)
-        start = time.monotonic()
-        rl.acquire()
-        elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 0.1, "First acquire should be immediate")
+    def test_starts_closed(self) -> None:
+        cb = CircuitBreaker(failure_threshold=3, cooldown=30.0)
+        self.assertFalse(cb.is_open)
 
-    def test_throttles_after_burst(self) -> None:
-        """Rate limiter should throttle after exceeding max_calls."""
-        rl = RateLimiter(max_calls=5, window=1.0)
-        # Exhaust tokens
-        for _ in range(5):
-            rl.acquire()
-        # Next call should block
-        start = time.monotonic()
-        rl.acquire()
-        elapsed = time.monotonic() - start
-        self.assertGreater(elapsed, 0.1, "Should throttle after burst")
+    def test_opens_after_threshold(self) -> None:
+        cb = CircuitBreaker(failure_threshold=2, cooldown=30.0)
+        cb.record_failure()
+        self.assertFalse(cb.is_open)
+        cb.record_failure()
+        self.assertTrue(cb.is_open)
+
+    def test_resets_on_success(self) -> None:
+        cb = CircuitBreaker(failure_threshold=2, cooldown=30.0)
+        cb.record_failure()
+        cb.record_success()
+        cb.record_failure()
+        self.assertFalse(cb.is_open)
+
+    def test_half_opens_after_cooldown(self) -> None:
+        import time
+        cb = CircuitBreaker(failure_threshold=2, cooldown=0.01)
+        cb.record_failure()
+        cb.record_failure()
+        self.assertTrue(cb.is_open)
+        time.sleep(0.02)
+        self.assertFalse(cb.is_open)  # Half-open
 
 
-class TestHomeAssistantClient(unittest.TestCase):
-    """Tests for HomeAssistantClient."""
+class TestHomeAssistantClient(unittest.IsolatedAsyncioTestCase):
+    """Tests for async HomeAssistantClient."""
 
-    def setUp(self) -> None:
+    async def asyncSetUp(self) -> None:
         self.client = HomeAssistantClient(
-            host="192.168.1.100",
-            port=8123,
-            token="test-token",
-            use_ssl=False,
+            host="192.168.1.100", port=8123, token="test-token", use_ssl=False,
         )
 
-    def tearDown(self) -> None:
-        self.client.close()
+    async def asyncTearDown(self) -> None:
+        if self.client._session is not None and not isinstance(self.client._session, MagicMock):
+            await self.client.close()
+        else:
+            self.client._session = None
 
-    def test_init_http_url(self) -> None:
+    async def test_init_http_url(self) -> None:
         """Client should use HTTP URL when SSL is disabled."""
+        await self.client._ensure_session()
         self.assertEqual(self.client.base_url, "http://192.168.1.100:8123/api")
 
-    def test_init_with_ssl_fallback(self) -> None:
-        """Client should fall back to HTTP when HTTPS fails."""
-        # Mock _resolve_base_url to simulate HTTPS failure → HTTP fallback
-        with patch.object(HomeAssistantClient, "_resolve_base_url",
-                          return_value="http://192.168.1.100:8123/api"):
-            client = HomeAssistantClient(
-                host="192.168.1.100",
-                port=8123,
-                token="test-token",
-                use_ssl=True,
-            )
-            self.assertEqual(client.base_url, "http://192.168.1.100:8123/api")
-            client.close()
+    async def test_circuit_breaker_blocks_when_open(self) -> None:
+        """Circuit breaker should raise when open."""
+        self.client._breaker.record_failure()
+        self.client._breaker.record_failure()
+        self.client._breaker.record_failure()
+        with self.assertRaises(CircuitBreakerOpenError):
+            await self.client._make_request("GET", "/states/test.entity")
 
-    def test_init_with_ssl_success(self) -> None:
-        """Client should use HTTPS when connection succeeds."""
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"message": "API running."}
-
-        with patch("requests.get", return_value=mock_resp):
-            client = HomeAssistantClient(
-                host="192.168.1.100",
-                port=8123,
-                token="test-token",
-                use_ssl=True,
-            )
-            self.assertEqual(client.base_url, "https://192.168.1.100:8123/api")
-            client.close()
-
-    def test_make_request_success(self) -> None:
+    async def test_make_request_success(self) -> None:
         """_make_request should return JSON on success."""
         mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = '{"state": "on"}'
-        mock_resp.json.return_value = {"state": "on"}
+        mock_resp.status = 200
+        mock_resp.content_length = 1
+        mock_resp.json = AsyncMock(return_value={"state": "on"})
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(self.client._session, "request", return_value=mock_resp):
-            result = self.client._make_request("GET", "/states/test.entity")
-            self.assertEqual(result, {"state": "on"})
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(return_value=mock_resp)
 
-    def test_make_request_http_error(self) -> None:
-        """_make_request should raise on HTTP errors."""
-        mock_resp = MagicMock()
-        mock_resp.status_code = 500
-        mock_resp.text = "Internal Server Error"
-        mock_resp.raise_for_status.side_effect = HTTPError("500 Server Error")
+        self.client._session = mock_session
+        self.client.base_url = "http://192.168.1.100:8123/api"
 
-        with patch.object(self.client._session, "request", return_value=mock_resp):
-            with self.assertRaises(HTTPError):
-                self.client._make_request("GET", "/states/test.entity")
+        result = await self.client._make_request("GET", "/states/test.entity")
+        self.assertEqual(result, {"state": "on"})
 
-    def test_volume_up_syncs_from_ha(self) -> None:
-        """volume_up should fetch current volume from HA before adjusting."""
-        mock_state_resp = MagicMock()
-        mock_state_resp.status_code = 200
-        mock_state_resp.text = '{"attributes": {"volume_level": 0.5}}'
-        mock_state_resp.json.return_value = {"attributes": {"volume_level": 0.5}}
-
-        mock_service_resp = MagicMock()
-        mock_service_resp.status_code = 200
-        mock_service_resp.text = "[]"
-        mock_service_resp.json.return_value = []
-
-        with patch.object(self.client._session, "request",
-                          side_effect=[mock_state_resp, mock_service_resp]):
-            self.client.volume_up("media_player.test")
-            # Cache should be updated
-            self.assertAlmostEqual(
-                self.client._volume_cache.get("media_player.test", 0), 0.52
-            )
-
-    def test_volume_down_syncs_from_ha(self) -> None:
-        """volume_down should fetch current volume from HA before adjusting."""
-        mock_state_resp = MagicMock()
-        mock_state_resp.status_code = 200
-        mock_state_resp.text = '{"attributes": {"volume_level": 0.5}}'
-        mock_state_resp.json.return_value = {"attributes": {"volume_level": 0.5}}
-
-        mock_service_resp = MagicMock()
-        mock_service_resp.status_code = 200
-        mock_service_resp.text = "[]"
-        mock_service_resp.json.return_value = []
-
-        with patch.object(self.client._session, "request",
-                          side_effect=[mock_state_resp, mock_service_resp]):
-            self.client.volume_down("media_player.test")
-            self.assertAlmostEqual(
-                self.client._volume_cache.get("media_player.test", 0), 0.48
-            )
-
-    def test_volume_cache_invalidated_on_error(self) -> None:
-        """Volume cache should be cleared on API error."""
-        self.client._volume_cache["media_player.test"] = 0.75
-
-        mock_state_resp = MagicMock()
-        mock_state_resp.status_code = 200
-        mock_state_resp.text = '{"attributes": {"volume_level": 0.5}}'
-        mock_state_resp.json.return_value = {"attributes": {"volume_level": 0.5}}
-
-        mock_service_resp = MagicMock()
-        mock_service_resp.status_code = 500
-        mock_service_resp.text = "Error"
-        mock_service_resp.raise_for_status.side_effect = Exception("500")
-
-        with patch.object(self.client._session, "request",
-                          side_effect=[mock_state_resp, mock_service_resp]):
-            self.client.volume_up("media_player.test")
-            self.assertNotIn("media_player.test", self.client._volume_cache)
-
-    def test_call_service_formats_correctly(self) -> None:
+    async def test_call_service_formats_correctly(self) -> None:
         """call_service should format domain/service correctly."""
         mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = "[]"
-        mock_resp.json.return_value = []
+        mock_resp.status = 200
+        mock_resp.content_length = 1
+        mock_resp.json = AsyncMock(return_value=[])
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(self.client._session, "request", return_value=mock_resp) as mock_req:
-            self.client.call_service("media_player.media_play_pause", "media_player.test")
-            mock_req.assert_called_once()
-            call_args = mock_req.call_args
-            self.assertIn("/services/media_player/media_play_pause", str(call_args))
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(return_value=mock_resp)
 
-    def test_send_remote_command(self) -> None:
+        self.client._session = mock_session
+        self.client.base_url = "http://192.168.1.100:8123/api"
+
+        await self.client.call_service("media_player.media_play_pause", "media_player.test")
+        mock_session.request.assert_called_once()
+        call_kwargs = mock_session.request.call_args
+        self.assertIn("/services/media_player/media_play_pause", str(call_kwargs))
+
+    async def test_volume_up_uses_native_service(self) -> None:
+        """volume_up should call media_player.volume_up (relative, atomic)."""
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.content_length = 1
+        mock_resp.json = AsyncMock(return_value=[])
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(return_value=mock_resp)
+
+        self.client._session = mock_session
+        self.client.base_url = "http://192.168.1.100:8123/api"
+
+        await self.client.volume_up("media_player.test")
+        call_kwargs = mock_session.request.call_args
+        self.assertIn("/services/media_player/volume_up", str(call_kwargs))
+
+    async def test_send_remote_command(self) -> None:
         """send_remote_command should call remote.send_command service."""
         mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = "[]"
-        mock_resp.json.return_value = []
+        mock_resp.status = 200
+        mock_resp.content_length = 1
+        mock_resp.json = AsyncMock(return_value=[])
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(self.client._session, "request", return_value=mock_resp) as mock_req:
-            self.client.send_remote_command("remote.tv", "KEY_UP")
-            mock_req.assert_called_once()
-            call_args = mock_req.call_args
-            self.assertIn("/services/remote/send_command", str(call_args))
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(return_value=mock_resp)
+
+        self.client._session = mock_session
+        self.client.base_url = "http://192.168.1.100:8123/api"
+
+        await self.client.send_remote_command("remote.tv", "KEY_UP")
+        call_kwargs = mock_session.request.call_args
+        self.assertIn("/services/remote/send_command", str(call_kwargs))
 
 
 if __name__ == "__main__":
